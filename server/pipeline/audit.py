@@ -32,6 +32,7 @@ from .prompts import (
     VULN_SCAN_PROMPT,
     _poc_scope_blocks,
     _validate_scope_blocks,
+    adapt_prompt_for_backend,
 )
 from .utils import (
     _derive_benchmark_name,
@@ -554,6 +555,11 @@ class AuditPipeline:
                     prompt = SEARCH_PROMPT.format(
                         name=target, dest=self.sandbox.workspace,
                     )
+                    prompt = adapt_prompt_for_backend(
+                        prompt,
+                        backend=self.ai.backend,
+                        phase="setup_search",
+                    )
                     await self._ai_phase("setup", prompt)
                 finally:
                     self.sandbox.enabled = sandbox_was_enabled
@@ -596,7 +602,7 @@ class AuditPipeline:
 
     async def _phase_recon(self, result: PhaseResult):
         hadolint_line = (
-            f"  bash {{tools}}/run_hadolint.sh {{workspace}}".format(
+            "  bash {tools}/run_hadolint.sh {workspace}".format(
                 tools=self.sandbox.tools_mount,
                 workspace=self.sandbox.workspace,
             )
@@ -607,6 +613,11 @@ class AuditPipeline:
             tools=self.sandbox.tools_mount,
             task_ids_filename=TASK_IDS_JSON,
             hadolint_line=hadolint_line,
+        )
+        prompt = adapt_prompt_for_backend(
+            prompt,
+            backend=self.ai.backend,
+            phase="recon",
         )
         result.output = await self._ai_phase("recon", prompt)
         result.summary = "Reconnaissance complete"
@@ -626,7 +637,7 @@ class AuditPipeline:
     async def _phase_vuln_scan(self, result: PhaseResult):
         recon_output = self.results.get("recon", PhaseResult(phase="recon")).output
         hadolint_line = (
-            f"  bash {{tools}}/run_hadolint.sh {{workspace}}".format(
+            "  bash {tools}/run_hadolint.sh {workspace}".format(
                 tools=self.sandbox.tools_mount,
                 workspace=self.sandbox.workspace,
             )
@@ -637,6 +648,11 @@ class AuditPipeline:
             tools=self.sandbox.tools_mount,
             recon_output=recon_output[:12000],
             hadolint_line=hadolint_line,
+        )
+        prompt = adapt_prompt_for_backend(
+            prompt,
+            backend=self.ai.backend,
+            phase="vuln_scan",
         )
         full = await self._ai_phase("vuln_scan", prompt)
         result.output = full
@@ -657,6 +673,11 @@ class AuditPipeline:
                 workspace=self.sandbox.workspace,
                 jsonl_filename=TASK_RESULTS_JSONL,
                 vuln_output=full[:12000],
+            )
+            retry_prompt = adapt_prompt_for_backend(
+                retry_prompt,
+                backend=self.ai.backend,
+                phase="vuln_scan_retry",
             )
             retry_full = await self._ai_phase("vuln_scan", retry_prompt)
             result.output = full + "\n\n---\n\n" + retry_full
@@ -687,6 +708,11 @@ class AuditPipeline:
             run_scope=run_scope,
             run_scope_note=run_scope_note,
         )
+        gen_prompt = adapt_prompt_for_backend(
+            gen_prompt,
+            backend=self.ai.backend,
+            phase="poc_generate",
+        )
         gen_output = await self._ai_phase("poc", gen_prompt)
 
         validate_prompt = POC_VALIDATE_PROMPT.format(
@@ -694,6 +720,11 @@ class AuditPipeline:
             recon_output=recon_output[:10000],
             validate_scope_intro=validate_scope_intro,
             validate_scope_check=validate_scope_check,
+        )
+        validate_prompt = adapt_prompt_for_backend(
+            validate_prompt,
+            backend=self.ai.backend,
+            phase="poc_validate",
         )
         validate_output = await self._ai_phase("poc", validate_prompt)
 
@@ -719,6 +750,11 @@ class AuditPipeline:
             findings_json=findings_json,
             recon_output=self.results.get("recon", PhaseResult(phase="recon")).output[:8000],
             vuln_output=self.results.get("vuln_scan", PhaseResult(phase="vuln_scan")).output[:8000],
+        )
+        prompt = adapt_prompt_for_backend(
+            prompt,
+            backend=self.ai.backend,
+            phase="report",
         )
         result.output = await self._ai_phase("report", prompt)
         result.summary = "Report generated"

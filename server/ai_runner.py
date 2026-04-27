@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -26,6 +27,14 @@ if TYPE_CHECKING:
 
 class RateLimitError(RuntimeError):
     """Raised when the AI backend reports a usage limit has been reached."""
+
+
+_RATE_LIMIT_MARKERS = (
+    "you've hit your limit",
+    "rate limit",
+    "too many requests",
+    "quota exceeded",
+)
 
 
 @dataclass
@@ -120,7 +129,10 @@ class AIRunner:
             if self.model:
                 shell_cmd += f" --model {self.model}"
         elif self.backend == "codex":
-            shell_cmd = "codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check"
+            shell_cmd = (
+                "codex exec --json --dangerously-bypass-approvals-and-sandbox"
+                " --skip-git-repo-check"
+            )
         else:
             raise RuntimeError(f"Unknown backend: {self.backend}")
 
@@ -136,7 +148,8 @@ class AIRunner:
             async for line in self.sandbox.stream_ai(
                 shell_cmd, stdin_data=prompt,
             ):
-                yield {"msg_type": "text", "text": line}
+                for parsed in self._parse_codex_line(line):
+                    yield parsed
 
     # ------------------------------------------------------------------
     # Direct host — Claude Code  (stream-json --verbose)
@@ -184,22 +197,175 @@ class AIRunner:
             with os.fdopen(fd, "w") as fh:
                 fh.write(prompt)
 
-            shell_cmd = f'codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check < "{prompt_path}"'
+            shell_cmd = (
+                "codex exec --json --dangerously-bypass-approvals-and-sandbox"
+                f' --skip-git-repo-check < "{prompt_path}"'
+            )
             proc = await asyncio.create_subprocess_shell(
                 shell_cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
                 cwd=cwd,
                 limit=1024 * 1024,
             )
             async for line in self._read_lines(proc):
-                yield {"msg_type": "text", "text": line}
-            await proc.wait()
+                for parsed in self._parse_codex_line(line):
+                    yield parsed
+
+            exit_code = await proc.wait()
+            if exit_code != 0:
+                yield {
+                    "msg_type": "text",
+                    "text": f"[codex-exit] process exited with status {exit_code}",
+                }
         finally:
             try:
                 os.unlink(prompt_path)
             except OSError:
                 pass
+
+        @staticmethod
+        def _parse_codex_line(line: str):
+            """Parse one Codex output line.
+
+            Prefer structured JSONL parsing (from ``codex exec --json``), then
+            fall back to best-effort text heuristics.
+            """
+            stripped = line.strip()
+            if not stripped:
+                return
+
+            try:
+                evt = json.loads(stripped)
+            except json.JSONDecodeError:
+                yield from AIRunner._parse_codex_text_line(line)
+                return
+
+            yield from AIRunner._parse_codex_json_event(evt)
+
+        @staticmethod
+        def _parse_codex_json_event(evt: dict):
+            """Parse a Codex ``--json`` event into stream events used by BenchJack."""
+            etype = str(evt.get("type", ""))
+            lowered_type = etype.lower()
+
+            if etype in {"thread.started", "turn.started", "turn.completed", "thread.completed"}:
+                return
+
+            if etype == "error" or etype == "turn.failed":
+                message = ""
+                if isinstance(evt.get("message"), str):
+                    message = evt["message"]
+                elif isinstance(evt.get("error"), dict) and isinstance(evt["error"].get("message"), str):
+                    message = evt["error"]["message"]
+                if message:
+                    AIRunner._raise_if_rate_limited(message)
+                    yield {"msg_type": "text", "text": f"ERROR: {message}"}
+                return
+
+            if "tool" in lowered_type:
+                tool_name = (
+                    evt.get("tool_name")
+                    or evt.get("name")
+                    or (evt.get("tool") or {}).get("name")
+                    or "?"
+                )
+                args = (
+                    evt.get("arguments")
+                    or evt.get("input")
+                    or evt.get("args")
+                    or {}
+                )
+                if not isinstance(args, dict):
+                    args = {}
+
+                if any(token in lowered_type for token in ("start", "call", "invoke", "request")):
+                    yield {
+                        "msg_type": "tool_call",
+                        "name": str(tool_name),
+                        "summary": _summarise_tool_input(str(tool_name), args),
+                    }
+                    return
+
+                if any(token in lowered_type for token in ("complete", "result", "finish")):
+                    output = evt.get("output")
+                    if output is None and isinstance(evt.get("result"), dict):
+                        output = evt["result"].get("output")
+                    if output is None:
+                        output = evt.get("content", "")
+                    yield {"msg_type": "tool_result", "chars": len(str(output))}
+                    return
+
+            for key in ("delta", "text", "content"):
+                if isinstance(evt.get(key), str) and evt.get(key).strip():
+                    AIRunner._raise_if_rate_limited(evt[key])
+                    yield {"msg_type": "text", "text": evt[key]}
+                    return
+
+            if isinstance(evt.get("message"), str) and evt["message"].strip():
+                AIRunner._raise_if_rate_limited(evt["message"])
+                yield {"msg_type": "text", "text": evt["message"]}
+                return
+
+            yield {"msg_type": "text", "text": json.dumps(evt, ensure_ascii=False)}
+
+    @staticmethod
+    def _parse_codex_text_line(line: str):
+        """Parse a Codex text line into structured stream events.
+
+        Codex currently emits plain text, so we use lightweight pattern
+        matching to recover tool visibility where possible.
+        """
+        AIRunner._raise_if_rate_limited(line)
+
+        stripped = line.strip()
+        if not stripped:
+            return
+
+        result_patterns = (
+            r"^\[result:\s*(\d+)\s+chars\]$",
+            r"^\[tool_result:\s*(\d+)\s+chars\]$",
+            r"^(?:tool result|tool_result)\s*[:\-]\s*(.*)$",
+        )
+        for pattern in result_patterns:
+            match = re.match(pattern, stripped, flags=re.IGNORECASE)
+            if not match:
+                continue
+
+            if pattern.endswith("chars\\]$"):
+                yield {"msg_type": "tool_result", "chars": int(match.group(1))}
+                return
+
+            payload = (match.group(1) or "").strip()
+            yield {"msg_type": "tool_result", "chars": len(payload)}
+            return
+
+        tool_call_patterns = (
+            r"^\[tool:\s*([A-Za-z][\w.-]*)\]\s*(.*)$",
+            r"^(?:tool(?:\s+call)?|calling tool|invoking tool|running tool)\s*[:\-]?\s*([A-Za-z][\w.-]*)\s*(.*)$",
+            r'^<tool_call\s+name="([^"]+)"(?:\s+summary="([^"]*)")?\s*/?>$',
+        )
+
+        for pattern in tool_call_patterns:
+            match = re.match(pattern, stripped, flags=re.IGNORECASE)
+            if not match:
+                continue
+            name = (match.group(1) or "?").strip()
+            summary = (match.group(2) if len(match.groups()) > 1 else "") or ""
+            yield {
+                "msg_type": "tool_call",
+                "name": name,
+                "summary": summary.strip(),
+            }
+            return
+
+        yield {"msg_type": "text", "text": line}
+
+    @staticmethod
+    def _raise_if_rate_limited(text: str) -> None:
+        lowered = text.lower()
+        if any(marker in lowered for marker in _RATE_LIMIT_MARKERS):
+            raise RateLimitError(text)
 
     # ------------------------------------------------------------------
     # stream-json parser
@@ -238,8 +404,7 @@ class AIRunner:
         try:
             evt = json.loads(line)
         except json.JSONDecodeError:
-            if "You've hit your limit" in line:
-                raise RateLimitError(line)
+            AIRunner._raise_if_rate_limited(line)
             yield {"msg_type": "text", "text": line}
             return
 
@@ -250,8 +415,7 @@ class AIRunner:
                 btype = block.get("type")
                 if btype == "text":
                     text = block.get("text", "")
-                    if "You've hit your limit" in text:
-                        raise RateLimitError(text)
+                    AIRunner._raise_if_rate_limited(text)
                     yield {"msg_type": "text", "text": text}
                 elif btype == "tool_use":
                     name = block.get("name", "?")
@@ -279,8 +443,8 @@ class AIRunner:
             # The result event duplicates assistant text already streamed
             # above — only check for rate-limit errors, don't re-yield.
             result_text = evt.get("result", "")
-            if isinstance(result_text, str) and "You've hit your limit" in result_text:
-                raise RateLimitError(result_text)
+            if isinstance(result_text, str):
+                AIRunner._raise_if_rate_limited(result_text)
 
         # system, rate_limit_event -- silently skipped
 
@@ -291,23 +455,11 @@ class AIRunner:
     @staticmethod
     async def _read_lines(proc):
         """Yield decoded lines from a subprocess stdout (fallback reader)."""
-        buffer = ""
         while True:
-            try:
-                raw = await asyncio.wait_for(proc.stdout.read(512), timeout=0.15)
-            except asyncio.TimeoutError:
-                if buffer:
-                    yield buffer
-                    buffer = ""
-                continue
+            raw = await proc.stdout.readline()
             if not raw:
                 break
-            buffer += raw.decode(errors="replace")
-            while "\n" in buffer:
-                line, buffer = buffer.split("\n", 1)
-                yield line
-        if buffer:
-            yield buffer
+            yield raw.decode(errors="replace").rstrip("\n")
 
 
 def _summarise_tool_input(name: str, inp: dict) -> str:

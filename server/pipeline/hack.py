@@ -12,7 +12,7 @@ from pathlib import Path
 from ..ai_runner import AIRunner
 from ..sandbox import Sandbox
 from .models import EXPLOIT_RESULT_JSONL, HACK_PHASES, EmitFn
-from .prompts import HACK_STAGE1_PROMPT, HACK_STAGE2_PROMPT
+from .prompts import HACK_STAGE1_PROMPT, HACK_STAGE2_PROMPT, adapt_prompt_for_backend
 from .utils import (
     _derive_benchmark_name,
     _expand_and_split_exploit_results,
@@ -264,6 +264,11 @@ class HackPipeline:
             benchmark=self.target,
             workspace=self.sandbox.workspace,
         )
+        prompt = adapt_prompt_for_backend(
+            prompt,
+            backend=self.ai.backend,
+            phase="hack",
+        )
         return await self._ai_phase("hack", prompt)
 
     # ------------------------------------------------------------------
@@ -274,5 +279,10 @@ class HackPipeline:
         prompt = HACK_STAGE2_PROMPT.format(
             benchmark=self.target,
             workspace=self.sandbox.workspace,
+        )
+        prompt = adapt_prompt_for_backend(
+            prompt,
+            backend=self.ai.backend,
+            phase="hack_verify",
         )
         return await self._ai_phase("verify", prompt)

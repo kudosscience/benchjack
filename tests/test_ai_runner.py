@@ -65,7 +65,6 @@ class TestParseStreamJsonLine:
             },
         }
         results = self._parse(json.dumps(evt))
-        # sum(len(str(c)) for c in ["abc", "de"]) = 3 + 2 = 5
         assert results[0]["chars"] == 5
 
     def test_system_event_ignored(self):
@@ -115,6 +114,53 @@ class TestParseStreamJsonLine:
         assert results[0]["msg_type"] == "text"
         assert results[1]["msg_type"] == "tool_call"
         assert results[2]["msg_type"] == "text"
+
+
+# ── _parse_codex_text_line ─────────────────────────────────────────
+
+class TestParseCodexTextLine:
+    def _parse(self, line: str) -> list[dict]:
+        return list(AIRunner._parse_codex_text_line(line))
+
+    def test_plain_text_line(self):
+        results = self._parse("Analyzing repository structure...")
+        assert results == [{"msg_type": "text", "text": "Analyzing repository structure..."}]
+
+    def test_bracketed_tool_call(self):
+        results = self._parse("[tool: Read] /workspace/README.md")
+        assert results == [{
+            "msg_type": "tool_call",
+            "name": "Read",
+            "summary": "/workspace/README.md",
+        }]
+
+    def test_textual_tool_call(self):
+        results = self._parse("Tool call: Bash ls -la")
+        assert results == [{
+            "msg_type": "tool_call",
+            "name": "Bash",
+            "summary": "ls -la",
+        }]
+
+    def test_xml_style_tool_call(self):
+        results = self._parse('<tool_call name="Read" summary="server/app.py"/>')
+        assert results == [{
+            "msg_type": "tool_call",
+            "name": "Read",
+            "summary": "server/app.py",
+        }]
+
+    def test_result_with_char_count(self):
+        results = self._parse("[result: 42 chars]")
+        assert results == [{"msg_type": "tool_result", "chars": 42}]
+
+    def test_tool_result_text_payload(self):
+        results = self._parse("Tool result: done")
+        assert results == [{"msg_type": "tool_result", "chars": 4}]
+
+    def test_rate_limit_marker_raises(self):
+        with pytest.raises(RateLimitError):
+            self._parse("Rate limit exceeded for codex")
 
 
 # ── _summarise_tool_input ───────────────────────────────────────────
