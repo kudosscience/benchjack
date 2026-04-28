@@ -41,6 +41,9 @@ export function setRunning(running) {
   els.cancelBtn.style.display = running ? "" : "none";
   $('label[for="target-input"]').style.display = running ? "none" : "";
   $$(".cycle-btn").forEach(g => { g.style.display = running ? "none" : ""; });
+  if (els.sandboxEgressInput) els.sandboxEgressInput.disabled = running || !state.useSandbox;
+  if (els.sandboxHookInput) els.sandboxHookInput.disabled = running || !state.useSandbox;
+  if (els.sandboxAdvanced) els.sandboxAdvanced.classList.toggle("is-disabled", running || !state.useSandbox);
 
   if (running) {
     // Hide all action buttons while pipeline is running

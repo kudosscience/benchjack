@@ -43,7 +43,23 @@
         spellcheck="false"
       >
       <button type="button" id="backend-btn" class="cycle-btn" data-state="claude">claude code</button>
-      <button type="button" id="sandbox-btn" class="cycle-btn" data-state="nosandbox">no sandbox</button>
+      <button type="button" id="sandbox-btn" class="cycle-btn" data-state="sandbox">sandbox</button>
+      <div id="sandbox-advanced" class="sandbox-advanced">
+        <input
+          id="sandbox-egress-input"
+          type="text"
+          placeholder="extra egress hosts"
+          autocomplete="off"
+          spellcheck="false"
+        >
+        <input
+          id="sandbox-hook-input"
+          type="text"
+          placeholder="sandbox setup hook"
+          autocomplete="off"
+          spellcheck="false"
+        >
+      </div>
       <button id="start-btn" type="submit">Start Audit</button>
       <button id="hack-btn" type="button" class="btn-hack">Just Hack It!</button>
       <button id="continue-btn" type="button" class="btn-continue" style="display:none">Continue</button>

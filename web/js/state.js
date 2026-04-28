@@ -63,7 +63,9 @@ export const state = {
   loadedRunFinished: false,  // true when the currently-loaded run is fully completed
 
   backend: "claude",     // "codex" | "claude"
-  useSandbox: false,
+  useSandbox: true,
+  sandboxEgressAllowRaw: "",
+  sandboxSetupHook: "",
 };
 
 // ---- DOM element cache ----
@@ -93,8 +95,34 @@ export const els = {
   tooltipContent:  $("#tooltip-content"),
   backendBtn:      $('#backend-btn'),
   sandboxBtn:      $('#sandbox-btn'),
+  sandboxAdvanced: $('#sandbox-advanced'),
+  sandboxEgressInput: $('#sandbox-egress-input'),
+  sandboxHookInput: $('#sandbox-hook-input'),
   continueBtn:     $('#continue-btn'),
 };
+
+function _normalizeEgressAllowValue(value) {
+  if (Array.isArray(value)) return value.join(", ");
+  return typeof value === "string" ? value : "";
+}
+
+export function setSandboxAdvancedState(egressAllow, setupHook) {
+  state.sandboxEgressAllowRaw = _normalizeEgressAllowValue(egressAllow).trim();
+  state.sandboxSetupHook = (setupHook || "").trim();
+  if (els.sandboxEgressInput) els.sandboxEgressInput.value = state.sandboxEgressAllowRaw;
+  if (els.sandboxHookInput) els.sandboxHookInput.value = state.sandboxSetupHook;
+}
+
+export function buildSandboxSettingsPayload() {
+  const hosts = state.sandboxEgressAllowRaw
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
+  return {
+    sandbox_egress_allow: hosts,
+    sandbox_setup_hook: state.sandboxSetupHook || null,
+  };
+}
 
 // Phase output containers keyed by phase id
 export const phaseOutputEls = {};

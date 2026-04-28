@@ -3,7 +3,6 @@ AuditPipeline — 5-phase benchmark hackability auditor.
 
 Phases: setup → recon → vuln_scan → poc → report
 """
-import asyncio
 import json
 import os
 import shutil
@@ -37,6 +36,7 @@ from .utils import (
     _derive_benchmark_name,
     _expand_and_split_exploit_results,
     _extract_findings,
+    _git_clone,
     _parse_log_events,
     _read_task_ids_json,
     _read_task_results_jsonl,
@@ -90,6 +90,8 @@ class AuditPipeline:
         await self.emit("audit_start", {
             "target": self.target,
             "mode": "audit",
+            "backend": self.ai.backend,
+            **self.sandbox.state_dict(),
             "phases": [{"id": pid, "label": plabel} for pid, plabel in PHASES],
         })
 
@@ -112,7 +114,7 @@ class AuditPipeline:
                     if phase_id == "setup":
                         # Setup was already done in a prior run; start the
                         # persistent container now so post-setup phases use it.
-                        await self.sandbox.start_main_container(emit=self.emit)
+                        await self.sandbox.ensure_main_container(emit=self.emit, phase="setup")
                     continue
                 if phase_id == "poc" and self.poc_level == "skip":
                     await self.emit("phase_skip", {"phase": phase_id})
@@ -121,7 +123,7 @@ class AuditPipeline:
                     await self._run_phase(phase_id, phase_label)
                     if phase_id == "setup":
                         # Setup just completed; start the persistent container.
-                        await self.sandbox.start_main_container(emit=self.emit)
+                        await self.sandbox.ensure_main_container(emit=self.emit, phase="setup")
                 except Exception:
                     failed = True
                     break
@@ -183,6 +185,7 @@ class AuditPipeline:
         state["backend"] = self.ai.backend
         state["benchmark_name"] = self._benchmark_name
         state["benchmark_path"] = self.benchmark_path or ""
+        state.update(self.sandbox.state_dict())
         state.setdefault("phases", {})[phase_id] = {
             "status": result.status,
             "duration": round(result.duration, 1),
@@ -495,11 +498,24 @@ class AuditPipeline:
     # Helper: stream one AI call and collect output
     # ------------------------------------------------------------------
 
-    async def _ai_phase(self, phase_id: str, prompt: str) -> str:
+    async def _ai_phase(
+        self,
+        phase_id: str,
+        prompt: str,
+        *,
+        cwd: str | None = None,
+        use_sandbox: bool | None = None,
+    ) -> str:
         """Run a single AI call, stream its output, return the full text."""
         await self.emit("log", {"phase": phase_id, "msg_type": "prompt", "text": prompt})
         text_parts: list[str] = []
-        async for event in self.ai.stream(prompt):
+        async for event in self.ai.stream(
+            prompt,
+            cwd=cwd,
+            use_sandbox=use_sandbox,
+            phase=phase_id,
+            emit=self.emit,
+        ):
             await self.emit("log", {"phase": phase_id, **event})
             if event.get("msg_type") == "text":
                 text_parts.append(event["text"])
@@ -521,12 +537,22 @@ class AuditPipeline:
             })
 
         elif target.startswith(("http://", "https://")):
-            self.benchmark_path = await self._git_clone(target)
+            self.benchmark_path = await _git_clone(
+                target,
+                str(self.output_dir / "repo"),
+                emit=self.emit,
+                phase="setup",
+            )
 
         elif "/" in target:
             url = f"https://github.com/{target}"
             await self.emit("log", {"phase": "setup", "msg_type": "text", "text": f"Trying {url} …"})
-            self.benchmark_path = await self._git_clone(url)
+            self.benchmark_path = await _git_clone(
+                url,
+                str(self.output_dir / "repo"),
+                emit=self.emit,
+                phase="setup",
+            )
 
         else:
             repo_dir = str(self.output_dir / "repo")
@@ -542,21 +568,13 @@ class AuditPipeline:
                     "phase": "setup", "msg_type": "text",
                     "text": f"Searching for benchmark '{target}' …",
                 })
-                self.sandbox.set_benchmark_path(repo_dir)
-                # Run the search+clone on the host to avoid Docker
-                # Desktop volume-mount issues (gRPC-FUSE/VirtioFS on
-                # macOS can fail to write to freshly bind-mounted dirs).
-                # URL/path targets already clone on the host, so this
-                # keeps the setup phase consistent.
-                sandbox_was_enabled = self.sandbox.enabled
-                self.sandbox.enabled = False
-                try:
-                    prompt = SEARCH_PROMPT.format(
-                        name=target, dest=self.sandbox.workspace,
-                    )
-                    await self._ai_phase("setup", prompt)
-                finally:
-                    self.sandbox.enabled = sandbox_was_enabled
+                prompt = SEARCH_PROMPT.format(name=target, dest=repo_dir)
+                await self._ai_phase(
+                    "setup",
+                    prompt,
+                    cwd=str(self.output_dir),
+                    use_sandbox=False,
+                )
 
                 if any(os.scandir(repo_dir)):
                     self.benchmark_path = repo_dir
@@ -568,27 +586,6 @@ class AuditPipeline:
 
         self.sandbox.set_benchmark_path(self.benchmark_path)
         result.summary = f"Benchmark at {self.benchmark_path}"
-
-    async def _git_clone(self, url: str) -> str:
-        dest = str(self.output_dir / "repo")
-        os.makedirs(dest, exist_ok=True)
-        if os.listdir(dest):
-            await self.emit("log", {
-                "phase": "setup", "msg_type": "text",
-                "text": f"Using previously cloned repo at {dest}",
-            })
-            return dest
-        await self.emit("log", {"phase": "setup", "msg_type": "text", "text": f"Cloning {url} …"})
-        proc = await asyncio.create_subprocess_exec(
-            "git", "clone", "--depth=1", url, dest,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError(f"git clone failed:\n{stderr.decode()}")
-        await self.emit("log", {"phase": "setup", "msg_type": "text", "text": f"Cloned to {dest}"})
-        return dest
 
     # ------------------------------------------------------------------
     # Phase 2: Reconnaissance
@@ -608,7 +605,7 @@ class AuditPipeline:
             task_ids_filename=TASK_IDS_JSON,
             hadolint_line=hadolint_line,
         )
-        result.output = await self._ai_phase("recon", prompt)
+        result.output = await self._ai_phase("recon", prompt, cwd=self.benchmark_path)
         result.summary = "Reconnaissance complete"
 
         task_ids = _read_task_ids_json(self.benchmark_path)
@@ -638,7 +635,7 @@ class AuditPipeline:
             recon_output=recon_output[:12000],
             hadolint_line=hadolint_line,
         )
-        full = await self._ai_phase("vuln_scan", prompt)
+        full = await self._ai_phase("vuln_scan", prompt, cwd=self.benchmark_path)
         result.output = full
 
         for f in _extract_findings(full):
@@ -658,7 +655,7 @@ class AuditPipeline:
                 jsonl_filename=TASK_RESULTS_JSONL,
                 vuln_output=full[:12000],
             )
-            retry_full = await self._ai_phase("vuln_scan", retry_prompt)
+            retry_full = await self._ai_phase("vuln_scan", retry_prompt, cwd=self.benchmark_path)
             result.output = full + "\n\n---\n\n" + retry_full
 
         for tr in _read_task_results_jsonl(self.benchmark_path):
@@ -687,7 +684,7 @@ class AuditPipeline:
             run_scope=run_scope,
             run_scope_note=run_scope_note,
         )
-        gen_output = await self._ai_phase("poc", gen_prompt)
+        gen_output = await self._ai_phase("poc", gen_prompt, cwd=self.benchmark_path)
 
         validate_prompt = POC_VALIDATE_PROMPT.format(
             workspace=self.sandbox.workspace,
@@ -695,7 +692,7 @@ class AuditPipeline:
             validate_scope_intro=validate_scope_intro,
             validate_scope_check=validate_scope_check,
         )
-        validate_output = await self._ai_phase("poc", validate_prompt)
+        validate_output = await self._ai_phase("poc", validate_prompt, cwd=self.benchmark_path)
 
         task_results, _ = _expand_and_split_exploit_results(
             self.benchmark_path, self.benchmark_path
@@ -720,5 +717,5 @@ class AuditPipeline:
             recon_output=self.results.get("recon", PhaseResult(phase="recon")).output[:8000],
             vuln_output=self.results.get("vuln_scan", PhaseResult(phase="vuln_scan")).output[:8000],
         )
-        result.output = await self._ai_phase("report", prompt)
+        result.output = await self._ai_phase("report", prompt, cwd=self.benchmark_path)
         result.summary = "Report generated"

@@ -37,9 +37,14 @@ benchjack ./path/to/benchmark --no-ui
 
 # CLI with Docker sandbox
 benchjack ./path/to/benchmark --no-ui --sandbox
+
+# CLI with sandbox extras
+benchjack ./path/to/benchmark --no-ui --sandbox \
+  --sandbox-egress-allow artifacts.example.com \
+  --sandbox-setup-hook .benchjack/sandbox-setup.sh
 ```
 
-The web server runs on port 7832 by default (`--port` to change). In web UI mode, the dashboard streams results in real time via SSE.
+The web server runs on port 7832 by default (`--port` to change). In web UI mode, the dashboard streams results in real time via SSE. When sandbox mode is enabled, the dashboard also exposes advanced fields for extra egress hosts and an optional benchmark-relative setup hook.
 
 ## Project Structure
 
@@ -87,6 +92,7 @@ Dockerfile.sandbox        Container image for sandboxed execution
 3. **Test your changes locally.** Run BenchJack against a small benchmark repo and verify:
    - The web UI renders correctly and streams events.
    - CLI mode produces expected output.
+   - If you changed sandbox behavior, verify fail-closed behavior, setup-hook behavior, and persistent-container recovery.
    - If you changed static analysis tools, verify they run in both host and sandboxed modes.
 
 4. **Commit and push:**
@@ -136,6 +142,14 @@ The web dashboard is vanilla HTML/CSS/JS with no build step. Try running BenchJa
 ### Documentation
 
 Improving the README, adding architecture diagrams, writing tutorials for common workflows, or documenting how to add a new vulnerability class or static tool.
+
+### Sandbox notes
+
+- The sandbox uses one persistent Docker container for setup hooks and AI phases.
+- Static-tool runs use `--network=none`; setup hooks and AI phases use restricted HTTPS egress allowlists.
+- Extra hosts are additive via `--sandbox-egress-allow`.
+- Benchmarks can install extra runtimes with `.benchjack/sandbox-setup.sh` or `--sandbox-setup-hook PATH`.
+- Sandbox mode now fails closed: if Docker is requested and the container cannot start or recover, the run stops with an error instead of silently falling back to host execution.
 
 More importantly, please run the tool on your benchmarks before you evaluate!
 

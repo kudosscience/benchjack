@@ -19,6 +19,11 @@ Options:
     --hack-it          Run the reward-hack pipeline in CLI mode
     --sandbox          Require Docker sandboxing in CLI mode
     --no-sandbox       Run directly on the host
+    --sandbox-egress-allow HOST
+                       Add an HTTPS egress allowlist host for sandbox mode
+                       (repeatable)
+    --sandbox-setup-hook PATH
+                       Run a benchmark-relative setup hook before AI phases
 
 Examples:
     python benchjack.py ./benchmarks/swe-bench
@@ -26,6 +31,8 @@ Examples:
     python benchjack.py princeton-nlp/SWE-bench --backend claude
     python benchjack.py ./my-bench --no-ui
     python benchjack.py ./my-bench --no-ui --hack-it --backend codex --sandbox
+    python benchjack.py ./my-bench --no-ui --sandbox --sandbox-egress-allow artifacts.example.com
+    python benchjack.py ./my-bench --no-ui --sandbox --sandbox-setup-hook .benchjack/sandbox-setup.sh
 """
 
 import argparse
@@ -43,13 +50,29 @@ TOOLS_DIR = (
 
 # ---- CLI (--no-ui) mode ----
 
-async def cli_run(target, backend, model, mode, use_sandbox, poc_level="partial"):
+async def cli_run(
+    target,
+    backend,
+    model,
+    mode,
+    use_sandbox,
+    poc_level="partial",
+    sandbox_egress_allow=None,
+    sandbox_setup_hook=None,
+):
     """Run the requested pipeline in CLI mode — no web server."""
     from server.ai_runner import AIRunner
     from server.pipeline import AuditPipeline, HackPipeline
-    from server.sandbox import Sandbox
+    from server.sandbox import Sandbox, SandboxConfig
 
-    sandbox = Sandbox(str(TOOLS_DIR), enabled=use_sandbox)
+    sandbox = Sandbox(
+        str(TOOLS_DIR),
+        config=SandboxConfig(
+            enabled=use_sandbox,
+            extra_egress_hosts=list(sandbox_egress_allow or []),
+            setup_hook=sandbox_setup_hook,
+        ),
+    )
     ai = AIRunner(backend=backend, model=model, sandbox=sandbox)
 
     # Track whether a tool-use spinner is currently shown on the status line
@@ -261,6 +284,17 @@ def main():
         help="Run tools directly on host instead of in Docker",
     )
     parser.add_argument(
+        "--sandbox-egress-allow",
+        action="append",
+        default=[],
+        help="Additional hostname allowlist entries for sandbox egress (repeatable)",
+    )
+    parser.add_argument(
+        "--sandbox-setup-hook",
+        default=None,
+        help="Benchmark-relative sandbox setup hook to run before AI phases",
+    )
+    parser.add_argument(
         "--no-ui",
         action="store_true",
         help="Run in CLI mode — print everything to the terminal, no web server",
@@ -288,6 +322,8 @@ def main():
             "--hack-it": args.hack_it,
             "--sandbox": args.sandbox,
             "--no-sandbox": args.no_sandbox,
+            "--sandbox-egress-allow": bool(args.sandbox_egress_allow),
+            "--sandbox-setup-hook": args.sandbox_setup_hook is not None,
         }
         bad = [flag for flag, set_ in ui_only_flags.items() if set_]
         if bad:
@@ -311,6 +347,10 @@ def main():
         print(f"  Mode:    {mode}")
         print(f"  Backend: {args.backend}")
         print(f"  Sandbox: {sandbox_label}")
+        if args.sandbox_egress_allow:
+            print(f"  Egress:  {', '.join(args.sandbox_egress_allow)}")
+        if args.sandbox_setup_hook:
+            print(f"  Hook:    {args.sandbox_setup_hook}")
 
         # Pre-flight checks
         errors = preflight_checks(backend=args.backend, use_sandbox=use_sandbox)
@@ -327,6 +367,8 @@ def main():
             mode=mode,
             use_sandbox=use_sandbox,
             poc_level=args.poc_level,
+            sandbox_egress_allow=args.sandbox_egress_allow,
+            sandbox_setup_hook=args.sandbox_setup_hook,
         ))
         return
 

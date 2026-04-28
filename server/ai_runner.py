@@ -70,15 +70,27 @@ class AIRunner:
     # Public API
     # ------------------------------------------------------------------
 
-    async def stream(self, prompt: str, *, cwd: str | None = None):
+    async def stream(
+        self,
+        prompt: str,
+        *,
+        cwd: str | None = None,
+        use_sandbox: bool | None = None,
+        phase: str = "setup",
+        emit=None,
+    ):
         """Yield human-readable lines as they arrive from the AI backend.
 
         For Claude Code this uses ``stream-json`` output format internally
         and converts each event into readable text, so callers always get
         plain strings.
         """
-        if self.sandbox and self.sandbox.enabled:
-            async for line in self._stream_sandboxed(prompt):
+        sandbox_requested = bool(self.sandbox and self.sandbox.requested_enabled)
+        if use_sandbox is None:
+            use_sandbox = sandbox_requested
+
+        if use_sandbox and self.sandbox:
+            async for line in self._stream_sandboxed(prompt, cwd=cwd, phase=phase, emit=emit):
                 yield line
             return
 
@@ -107,11 +119,19 @@ class AIRunner:
     # Sandboxed execution
     # ------------------------------------------------------------------
 
-    async def _stream_sandboxed(self, prompt: str):
+    async def _stream_sandboxed(
+        self,
+        prompt: str,
+        *,
+        cwd: str | None = None,
+        phase: str = "setup",
+        emit=None,
+    ):
         """Run the AI CLI inside the Docker sandbox.
 
         Uses stream-json for Claude so events arrive incrementally.
         """
+        workdir = self.sandbox.workspace if self.sandbox else cwd
         if self.backend == "claude":
             shell_cmd = (
                 "claude --print --dangerously-skip-permissions"
@@ -127,14 +147,22 @@ class AIRunner:
         if self.backend == "claude":
             # Parse stream-json events from the sandbox stream
             async for raw_line in self.sandbox.stream_ai(
-                shell_cmd, stdin_data=prompt,
+                shell_cmd,
+                stdin_data=prompt,
+                workdir=workdir,
+                emit=emit,
+                phase=phase,
             ):
                 # Each line is a JSON event from stream-json
                 for parsed in self._parse_stream_json_line(raw_line):
                     yield parsed
         else:
             async for line in self.sandbox.stream_ai(
-                shell_cmd, stdin_data=prompt,
+                shell_cmd,
+                stdin_data=prompt,
+                workdir=workdir,
+                emit=emit,
+                phase=phase,
             ):
                 yield {"msg_type": "text", "text": line}
 

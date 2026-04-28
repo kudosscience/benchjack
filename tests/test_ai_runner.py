@@ -1,6 +1,7 @@
 """Tests for server.ai_runner — stream-json parser and tool summariser."""
 
 import json
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -161,3 +162,31 @@ class TestSummariseToolInput:
         result = _summarise_tool_input("CustomTool", inp)
         assert len(result) == 120
         assert result.endswith("...")
+
+
+@pytest.mark.asyncio
+async def test_stream_can_force_host_mode_even_with_sandbox(monkeypatch):
+    sandbox = MagicMock()
+    sandbox.requested_enabled = True
+    runner = AIRunner.__new__(AIRunner)
+    runner.backend = "codex"
+    runner.model = None
+    runner.sandbox = sandbox
+    runner._stream_sandboxed = AsyncMock()
+
+    async def fake_host(prompt, cwd):
+        yield {"msg_type": "text", "text": f"{prompt}@{cwd}"}
+
+    runner._stream_codex = fake_host
+
+    events = []
+    async for evt in AIRunner.stream(
+        runner,
+        "hello",
+        cwd="/tmp/work",
+        use_sandbox=False,
+    ):
+        events.append(evt)
+
+    assert events == [{"msg_type": "text", "text": "hello@/tmp/work"}]
+    runner._stream_sandboxed.assert_not_called()

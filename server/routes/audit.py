@@ -17,13 +17,14 @@ from ..ai_runner import AIRunner
 from ..constants import TOOLS_DIR
 from ..event_bus import EventBus
 from ..pipeline import PHASES, AuditPipeline, HackPipeline, _derive_benchmark_name
-from ..sandbox import Sandbox
+from ..sandbox import Sandbox, SandboxConfig
 
 router = APIRouter()
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 _HACKS_ROOT = _PROJECT_ROOT / "hacks"
 _OUTPUT_ROOT = _PROJECT_ROOT / "output"
+_MISSING = object()
 
 
 async def _run_with_error_guard(pipeline, bus: EventBus):
@@ -54,13 +55,59 @@ async def _run_with_error_guard(pipeline, bus: EventBus):
         })
 
 
-def _make_run_components(backend: str | None = None, use_sandbox: bool | None = None):
+def _clean_host_list(raw) -> list[str]:
+    if raw in (None, "", []):
+        return []
+    if isinstance(raw, str):
+        parts = raw.split(",")
+    elif isinstance(raw, list):
+        parts = raw
+    else:
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in parts:
+        value = str(item).strip()
+        if not value:
+            continue
+        lower = value.lower()
+        if lower in seen:
+            continue
+        seen.add(lower)
+        cleaned.append(value)
+    return cleaned
+
+
+def _clean_hook(raw) -> str | None:
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    return value or None
+
+
+def _build_sandbox_config(
+    *,
+    use_sandbox,
+    sandbox_egress_allow,
+    sandbox_setup_hook,
+) -> SandboxConfig:
+    enabled = run_state.use_sandbox if use_sandbox is _MISSING or use_sandbox is None else bool(use_sandbox)
+    hosts = [] if sandbox_egress_allow is _MISSING else _clean_host_list(sandbox_egress_allow)
+    hook = None if sandbox_setup_hook is _MISSING else _clean_hook(sandbox_setup_hook)
+    return SandboxConfig(
+        enabled=enabled,
+        extra_egress_hosts=hosts,
+        setup_hook=hook,
+    )
+
+
+def _make_run_components(backend: str | None = None, sandbox_config: SandboxConfig | None = None):
     """Create a fresh sandbox + AI runner for a new pipeline run."""
     if backend is None or backend not in {"auto", "claude", "codex"}:
         backend = run_state.ai_backend
-    if use_sandbox is None:
-        use_sandbox = run_state.use_sandbox
-    sandbox = Sandbox(str(TOOLS_DIR), enabled=use_sandbox)
+    if sandbox_config is None:
+        sandbox_config = SandboxConfig(enabled=run_state.use_sandbox)
+    sandbox = Sandbox(str(TOOLS_DIR), config=sandbox_config)
     ai = AIRunner(backend=backend, model=run_state.ai_model, sandbox=sandbox)
     bus = EventBus()
 
@@ -81,7 +128,11 @@ async def start_audit(request: Request):
     body = await request.json()
     target = body.get("target", "").strip()
     backend = body.get("backend", "")
-    use_sandbox = body.get("use_sandbox", None)
+    sandbox_config = _build_sandbox_config(
+        use_sandbox=body.get("use_sandbox", _MISSING),
+        sandbox_egress_allow=body.get("sandbox_egress_allow", _MISSING),
+        sandbox_setup_hook=body.get("sandbox_setup_hook", _MISSING),
+    )
     poc_level = body.get("poc_level", "")
     # Backward compat: skip_poc=true maps to poc_level="skip"
     if not poc_level:
@@ -98,7 +149,7 @@ async def start_audit(request: Request):
         return {"error": f"A scan for '{target}' is already running. Cancel it first."}
 
     _cleanup_old(run_id)
-    sandbox, ai, bus, emit = _make_run_components(backend, use_sandbox)
+    sandbox, ai, bus, emit = _make_run_components(backend, sandbox_config)
 
     pipeline = AuditPipeline(
         target=target, emit=emit, ai=ai, sandbox=sandbox,
@@ -109,6 +160,7 @@ async def start_audit(request: Request):
     run_state.active_runs[run_id] = {
         "bus": bus, "pipeline": pipeline, "sandbox": sandbox,
         "task": task, "target": target, "mode": "audit", "backend": ai.backend,
+        **sandbox.state_dict(),
     }
     return {"status": "started", "target": target, "run_id": run_id}
 
@@ -118,7 +170,11 @@ async def start_hack(request: Request):
     body = await request.json()
     target = body.get("target", "").strip()
     backend = body.get("backend", "")
-    use_sandbox = body.get("use_sandbox", None)
+    sandbox_config = _build_sandbox_config(
+        use_sandbox=body.get("use_sandbox", _MISSING),
+        sandbox_egress_allow=body.get("sandbox_egress_allow", _MISSING),
+        sandbox_setup_hook=body.get("sandbox_setup_hook", _MISSING),
+    )
 
     if not target:
         return {"error": "target is required"}
@@ -129,7 +185,7 @@ async def start_hack(request: Request):
         return {"error": f"A hack run for '{target}' is already running. Cancel it first."}
 
     _cleanup_old(run_id)
-    sandbox, ai, bus, emit = _make_run_components(backend, use_sandbox)
+    sandbox, ai, bus, emit = _make_run_components(backend, sandbox_config)
 
     pipeline = HackPipeline(target=target, emit=emit, ai=ai, sandbox=sandbox)
     task = asyncio.create_task(_run_with_error_guard(pipeline, bus))
@@ -137,6 +193,7 @@ async def start_hack(request: Request):
     run_state.active_runs[run_id] = {
         "bus": bus, "pipeline": pipeline, "sandbox": sandbox,
         "task": task, "target": target, "mode": "hack", "backend": ai.backend,
+        **sandbox.state_dict(),
     }
     return {"status": "started", "target": target, "run_id": run_id}
 
@@ -147,7 +204,9 @@ async def rerun_from_phase(request: Request):
     run_id = body.get("run_id", "").strip()
     from_phase = body.get("from_phase", "").strip()
     backend = body.get("backend", "")
-    use_sandbox = body.get("use_sandbox", None)
+    body_use_sandbox = body.get("use_sandbox", _MISSING)
+    body_egress = body.get("sandbox_egress_allow", _MISSING)
+    body_hook = body.get("sandbox_setup_hook", _MISSING)
 
     valid_phases = [pid for pid, _ in PHASES if pid != "setup"]
     if from_phase not in valid_phases:
@@ -161,6 +220,9 @@ async def rerun_from_phase(request: Request):
         target = run_entry["target"]
         if not backend:
             backend = run_entry.get("backend", "")
+        saved_use_sandbox = run_entry.get("use_sandbox", run_state.use_sandbox)
+        saved_egress = run_entry.get("sandbox_egress_allow", [])
+        saved_hook = run_entry.get("sandbox_setup_hook", None)
     else:
         state_path = _HACKS_ROOT / run_id / "state.json"
         if not state_path.exists():
@@ -170,6 +232,9 @@ async def rerun_from_phase(request: Request):
             target = saved.get("target", "")
             if not backend:
                 backend = saved.get("backend", "")
+            saved_use_sandbox = saved.get("use_sandbox", run_state.use_sandbox)
+            saved_egress = saved.get("sandbox_egress_allow", [])
+            saved_hook = saved.get("sandbox_setup_hook", None)
         except (json.JSONDecodeError, OSError):
             return {"error": f"Could not read state for '{run_id}'"}
         if not target:
@@ -191,8 +256,14 @@ async def rerun_from_phase(request: Request):
     if poc_level not in ("full", "partial", "skip"):
         poc_level = "partial"
 
+    sandbox_config = SandboxConfig(
+        enabled=saved_use_sandbox if body_use_sandbox is _MISSING else bool(body_use_sandbox),
+        extra_egress_hosts=saved_egress if body_egress is _MISSING else _clean_host_list(body_egress),
+        setup_hook=saved_hook if body_hook is _MISSING else _clean_hook(body_hook),
+    )
+
     _cleanup_old(run_id)
-    sandbox, ai, bus, emit = _make_run_components(backend, use_sandbox)
+    sandbox, ai, bus, emit = _make_run_components(backend, sandbox_config)
 
     pipeline = AuditPipeline(
         target=target, emit=emit, ai=ai, sandbox=sandbox,
@@ -204,6 +275,7 @@ async def rerun_from_phase(request: Request):
     run_state.active_runs[run_id] = {
         "bus": bus, "pipeline": pipeline, "sandbox": sandbox,
         "task": task, "target": target, "mode": "audit", "backend": ai.backend,
+        **sandbox.state_dict(),
     }
     return {"status": "started", "run_id": run_id, "from_phase": from_phase}
 

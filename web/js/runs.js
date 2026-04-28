@@ -1,16 +1,16 @@
 // ================================================================
-// Runs panel — list, load, and view previous pipeline runs
+// Runs panel -- list, load, and view previous pipeline runs
 // ================================================================
 
-import { state, els } from "./state.js";
+import { state, els, setSandboxAdvancedState } from "./state.js";
 import { resetUIState, setPhaseState } from "./ui.js";
 import { connectSSE } from "./sse.js";
 import { startAudit } from "./api.js";
 import { escapeHTML, formatDuration, formatTimeAgo } from "./utils.js";
 
 const runsPanel = document.querySelector("#runs-panel");
-const runsList  = document.querySelector("#runs-list");
-const runsBtn   = document.querySelector("#runs-btn");
+const runsList = document.querySelector("#runs-list");
+const runsBtn = document.querySelector("#runs-btn");
 
 let runsPanelOpen = false;
 
@@ -28,7 +28,7 @@ export function closeRunsPanel() {
 }
 
 async function fetchRuns() {
-  runsList.innerHTML = '<div class="runs-empty">Loading\u2026</div>';
+  runsList.innerHTML = '<div class="runs-empty">Loading...</div>';
   try {
     const resp = await fetch("/api/runs");
     const data = await resp.json();
@@ -65,29 +65,45 @@ function renderRunsList(runs) {
       .join("");
 
     const statusLabels = {
-      completed: "Completed", incomplete: "Incomplete",
-      failed: "Failed", empty: "Empty", running: "Running",
+      completed: "Completed",
+      incomplete: "Incomplete",
+      failed: "Failed",
+      empty: "Empty",
+      running: "Running",
     };
     const statusLabel = statusLabels[run.status] || run.status;
-    const duration    = run.total_duration > 0 ? formatDuration(run.total_duration) : "";
+    const duration = run.total_duration > 0 ? formatDuration(run.total_duration) : "";
     const findingsText = run.findings_count > 0
-      ? `${run.findings_count} finding${run.findings_count !== 1 ? "s" : ""}` : "";
+      ? `${run.findings_count} finding${run.findings_count !== 1 ? "s" : ""}`
+      : "";
     const timeAgo = formatTimeAgo(run.mtime);
 
-    const isRunning  = run.status === "running";
+    const isRunning = run.status === "running";
     const canContinue = run.status === "incomplete" || run.status === "failed";
 
     const runMode = run.mode || "audit";
-    _runsPhaseCache.set(run.name, run.phases || {});
     const runBackend = run.backend || "";
+    const runSandbox = run.use_sandbox ? "sandbox" : "nosandbox";
+    const runEgress = (run.sandbox_egress_allow || []).join(",");
+    const runHook = run.sandbox_setup_hook || "";
+    _runsPhaseCache.set(run.name, run.phases || {});
+
     let actions = "";
+    const commonAttrs =
+      `data-name="${escapeHTML(run.name)}" ` +
+      `data-target="${escapeHTML(run.target)}" ` +
+      `data-mode="${runMode}" ` +
+      `data-backend="${escapeHTML(runBackend)}" ` +
+      `data-sandbox="${runSandbox}" ` +
+      `data-egress="${escapeHTML(runEgress)}" ` +
+      `data-hook="${escapeHTML(runHook)}"`;
     if (isRunning) {
-      actions += `<button class="run-action run-action-view" data-name="${escapeHTML(run.name)}" data-target="${escapeHTML(run.target)}" data-mode="${runMode}" data-backend="${escapeHTML(runBackend)}">View</button>`;
+      actions += `<button class="run-action run-action-view" ${commonAttrs}>View</button>`;
     } else {
-      actions += `<button class="run-action run-action-load" data-name="${escapeHTML(run.name)}" data-target="${escapeHTML(run.target)}" data-mode="${runMode}" data-backend="${escapeHTML(runBackend)}">Load</button>`;
+      actions += `<button class="run-action run-action-load" ${commonAttrs}>Load</button>`;
     }
     if (canContinue) {
-      actions += `<button class="run-action run-action-continue" data-name="${escapeHTML(run.name)}" data-target="${escapeHTML(run.target)}">Continue</button>`;
+      actions += `<button class="run-action run-action-continue" ${commonAttrs}>Continue</button>`;
     }
 
     card.innerHTML = `
@@ -116,35 +132,77 @@ function renderRunsList(runs) {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const phases = _runsPhaseCache.get(btn.dataset.name) || {};
-      loadRun(btn.dataset.name, btn.dataset.target, btn.dataset.mode || "audit", phases, btn.dataset.backend || null);
+      loadRun(
+        btn.dataset.name,
+        btn.dataset.target,
+        btn.dataset.mode || "audit",
+        phases,
+        btn.dataset.backend || null,
+        btn.dataset.sandbox || "nosandbox",
+        btn.dataset.egress || "",
+        btn.dataset.hook || "",
+      );
     });
   });
 
   runsList.querySelectorAll(".run-action-view").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
-      viewActiveRun(btn.dataset.name, btn.dataset.target, btn.dataset.mode || "audit", btn.dataset.backend || null);
+      viewActiveRun(
+        btn.dataset.name,
+        btn.dataset.target,
+        btn.dataset.mode || "audit",
+        btn.dataset.backend || null,
+        btn.dataset.sandbox || "nosandbox",
+        btn.dataset.egress || "",
+        btn.dataset.hook || "",
+      );
     });
   });
 
   runsList.querySelectorAll(".run-action-continue").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
-      continueRun(btn.dataset.target);
+      continueRun(
+        btn.dataset.target,
+        btn.dataset.sandbox || "nosandbox",
+        btn.dataset.egress || "",
+        btn.dataset.hook || "",
+      );
     });
   });
 }
 
-async function loadRun(name, target, mode = "audit", phases = {}, backend = null) {
+function applySandboxFields(sandbox = "nosandbox", egress = "", hook = "") {
+  state.useSandbox = sandbox !== "nosandbox";
+  els.sandboxBtn.dataset.state = state.useSandbox ? "sandbox" : "nosandbox";
+  els.sandboxBtn.textContent = state.useSandbox ? "sandbox" : "no sandbox";
+  if (els.sandboxAdvanced) els.sandboxAdvanced.classList.toggle("is-disabled", !state.useSandbox);
+  if (els.sandboxEgressInput) els.sandboxEgressInput.disabled = !state.useSandbox;
+  if (els.sandboxHookInput) els.sandboxHookInput.disabled = !state.useSandbox;
+  setSandboxAdvancedState(egress, hook);
+}
+
+async function loadRun(
+  name,
+  target,
+  mode = "audit",
+  phases = {},
+  backend = null,
+  sandbox = "nosandbox",
+  egress = "",
+  hook = "",
+) {
   closeRunsPanel();
   resetUIState(mode);
-  document.querySelector("#scoreboard-empty-text").textContent = "Loading run\u2026";
+  document.querySelector("#scoreboard-empty-text").textContent = "Loading run...";
   els.targetInput.value = target;
   if (backend) {
     state.backend = backend === "claude" ? "claude" : "codex";
     els.backendBtn.dataset.state = state.backend;
     els.backendBtn.textContent = state.backend === "claude" ? "claude code" : "codex";
   }
+  applySandboxFields(sandbox, egress, hook);
 
   // Immediately paint the progress bar from persisted phase data so the
   // user sees the correct state before the SSE replay arrives.
@@ -169,7 +227,15 @@ async function loadRun(name, target, mode = "audit", phases = {}, backend = null
   }
 }
 
-function viewActiveRun(name, target, mode = "audit", backend = null) {
+function viewActiveRun(
+  name,
+  target,
+  mode = "audit",
+  backend = null,
+  sandbox = "nosandbox",
+  egress = "",
+  hook = "",
+) {
   closeRunsPanel();
   resetUIState(mode);
   els.targetInput.value = target;
@@ -178,11 +244,13 @@ function viewActiveRun(name, target, mode = "audit", backend = null) {
     els.backendBtn.dataset.state = state.backend;
     els.backendBtn.textContent = state.backend === "claude" ? "claude code" : "codex";
   }
+  applySandboxFields(sandbox, egress, hook);
   connectSSE(name);
 }
 
-async function continueRun(target) {
+async function continueRun(target, sandbox = "nosandbox", egress = "", hook = "") {
   closeRunsPanel();
   els.targetInput.value = target;
+  applySandboxFields(sandbox, egress, hook);
   startAudit(target);
 }

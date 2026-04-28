@@ -2,7 +2,7 @@
 // Entry point — wire up all event listeners and initialize the page
 // ================================================================
 
-import { $, $$, state, els } from "./state.js";
+import { $, $$, state, els, setSandboxAdvancedState } from "./state.js";
 import { setView, switchTab, setMainView, resetUIState, updateActionButtons } from "./ui.js";
 import { refilterFindings } from "./findings.js";
 import { showTooltip, showTaskTooltip, showHackedTooltip, hideTooltip } from "./scoreboard.js";
@@ -23,6 +23,11 @@ export function setSandbox(v) {
   const s = state.useSandbox ? "sandbox" : "nosandbox";
   els.sandboxBtn.dataset.state = s;
   els.sandboxBtn.textContent = state.useSandbox ? "sandbox" : "no sandbox";
+  if (els.sandboxAdvanced) {
+    els.sandboxAdvanced.classList.toggle("is-disabled", !state.useSandbox);
+  }
+  if (els.sandboxEgressInput) els.sandboxEgressInput.disabled = !state.useSandbox;
+  if (els.sandboxHookInput) els.sandboxHookInput.disabled = !state.useSandbox;
 }
 
 els.backendBtn.addEventListener("click", () => {
@@ -32,6 +37,18 @@ els.backendBtn.addEventListener("click", () => {
 els.sandboxBtn.addEventListener("click", () => {
   setSandbox(state.useSandbox ? "nosandbox" : "sandbox");
 });
+
+if (els.sandboxEgressInput) {
+  els.sandboxEgressInput.addEventListener("input", (e) => {
+    state.sandboxEgressAllowRaw = e.target.value;
+  });
+}
+
+if (els.sandboxHookInput) {
+  els.sandboxHookInput.addEventListener("input", (e) => {
+    state.sandboxSetupHook = e.target.value.trimStart();
+  });
+}
 
 // ---- Restart-phase selection (progress bar click) ----
 
@@ -250,6 +267,8 @@ if (params.has("target")) {
 }
 if (params.has("backend")) setBackend(params.get("backend"));
 if (params.has("sandbox")) setSandbox(params.get("sandbox") === "false" ? "nosandbox" : "sandbox");
+setSandboxAdvancedState(state.sandboxEgressAllowRaw, state.sandboxSetupHook);
+setSandbox(state.useSandbox ? "sandbox" : "nosandbox");
 
 // Auto-start if requested — then immediately strip the params from the URL
 // so a subsequent refresh does not re-trigger the auto-start.

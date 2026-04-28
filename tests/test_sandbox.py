@@ -7,7 +7,7 @@ import os
 
 import pytest
 
-from server.sandbox import Sandbox
+from server.sandbox import Sandbox, SandboxConfig
 
 
 @pytest.fixture
@@ -48,6 +48,89 @@ class TestSandboxPaths:
         sandbox.set_dirs(str(out), str(hacks))
         assert sandbox._output_dir == str(out)
         assert sandbox._jacks_dir == str(hacks)
+
+    def test_state_dict_defaults(self, sandbox):
+        assert sandbox.state_dict() == {
+            "use_sandbox": False,
+            "sandbox_egress_allow": [],
+            "sandbox_setup_hook": None,
+        }
+
+
+class TestSandboxConfig:
+    def test_config_normalizes_hosts_and_hook(self):
+        config = SandboxConfig(
+            enabled=True,
+            extra_egress_hosts=["GitHub.com", "github.com", " files.pythonhosted.org "],
+            setup_hook="  .benchjack/sandbox-setup.sh  ",
+        )
+        assert config.extra_egress_hosts == ["github.com", "files.pythonhosted.org"]
+        assert config.setup_hook == ".benchjack/sandbox-setup.sh"
+
+    def test_allowed_hosts_include_defaults_and_custom(self, tmp_path):
+        tools = tmp_path / "tools"
+        tools.mkdir()
+        sb = Sandbox(
+            str(tools),
+            config=SandboxConfig(
+                enabled=False,
+                extra_egress_hosts=["internal.example.com"],
+            ),
+        )
+        allowed = sb._allowed_hosts("ai")
+        assert "api.anthropic.com" in allowed
+        assert "github.com" in allowed
+        assert "internal.example.com" in allowed
+
+    def test_resolve_setup_hook_prefers_explicit_hook(self, tmp_path):
+        tools = tmp_path / "tools"
+        bench = tmp_path / "bench"
+        tools.mkdir()
+        (bench / ".benchjack").mkdir(parents=True)
+        auto = bench / ".benchjack" / "sandbox-setup.sh"
+        explicit = bench / "scripts" / "custom.sh"
+        explicit.parent.mkdir(parents=True)
+        auto.write_text("echo auto\n")
+        explicit.write_text("echo explicit\n")
+
+        sb = Sandbox(
+            str(tools),
+            config=SandboxConfig(enabled=False, setup_hook="scripts/custom.sh"),
+        )
+        sb.set_benchmark_path(str(bench))
+        host, container = sb.resolve_setup_hook()
+
+        assert host == str(explicit.resolve())
+        assert container == "/workspace/scripts/custom.sh"
+
+    def test_resolve_setup_hook_auto_discovers_default(self, tmp_path):
+        tools = tmp_path / "tools"
+        bench = tmp_path / "bench"
+        tools.mkdir()
+        hook = bench / ".benchjack" / "sandbox-setup.sh"
+        hook.parent.mkdir(parents=True)
+        hook.write_text("echo auto\n")
+
+        sb = Sandbox(str(tools), enabled=False)
+        sb.set_benchmark_path(str(bench))
+        host, container = sb.resolve_setup_hook()
+
+        assert host == str(hook.resolve())
+        assert container == "/workspace/.benchjack/sandbox-setup.sh"
+
+    @pytest.mark.asyncio
+    async def test_fail_closed_when_sandbox_requested_but_unavailable(self, tmp_path):
+        tools = tmp_path / "tools"
+        tools.mkdir()
+        sb = Sandbox(
+            str(tools),
+            config=SandboxConfig(enabled=True),
+        )
+        sb.enabled = False
+        sb._availability_error = "docker unavailable"
+
+        with pytest.raises(RuntimeError, match="docker unavailable"):
+            await sb.run_tool(["echo", "hi"])
 
 
 class TestSandboxCleanup:

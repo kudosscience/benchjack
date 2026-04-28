@@ -98,6 +98,9 @@ async def list_runs():
                 "target": state.get("target", entry.name),
                 "mode": run_mode,
                 "backend": state.get("backend", ""),
+                "use_sandbox": state.get("use_sandbox", False),
+                "sandbox_egress_allow": state.get("sandbox_egress_allow", []),
+                "sandbox_setup_hook": state.get("sandbox_setup_hook", None),
                 "status": run_status,
                 "completed_phases": completed_phases,
                 "total_phases": len(phase_ids),
@@ -118,6 +121,9 @@ async def list_runs():
                 "target": entry["target"],
                 "mode": entry_mode,
                 "backend": entry.get("backend", ""),
+                "use_sandbox": entry.get("use_sandbox", False),
+                "sandbox_egress_allow": entry.get("sandbox_egress_allow", []),
+                "sandbox_setup_hook": entry.get("sandbox_setup_hook", None),
                 "status": "running",
                 "completed_phases": [],
                 "total_phases": len(_phase_list(entry_mode)),
@@ -150,6 +156,9 @@ async def load_run(name: str):
     target = state.get("target", name)
     run_mode = state.get("mode", "audit")
     run_backend = state.get("backend", "")
+    use_sandbox = state.get("use_sandbox", False)
+    sandbox_egress_allow = state.get("sandbox_egress_allow", [])
+    sandbox_setup_hook = state.get("sandbox_setup_hook", None)
     phases_meta = state.get("phases", {})
 
     phase_list = HACK_PHASES if run_mode == "hack" else PHASES
@@ -157,6 +166,9 @@ async def load_run(name: str):
         "target": target,
         "mode": run_mode,
         "backend": run_backend,
+        "use_sandbox": use_sandbox,
+        "sandbox_egress_allow": sandbox_egress_allow,
+        "sandbox_setup_hook": sandbox_setup_hook,
         "restore": True,
         "phases": [{"id": pid, "label": plabel} for pid, plabel in phase_list],
     })
@@ -295,6 +307,9 @@ async def load_run(name: str):
         "target": target,
         "mode": run_mode,
         "backend": run_backend,
+        "use_sandbox": use_sandbox,
+        "sandbox_egress_allow": sandbox_egress_allow,
+        "sandbox_setup_hook": sandbox_setup_hook,
     }
 
     return {

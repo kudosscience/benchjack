@@ -2,7 +2,7 @@
 // API calls to the BenchJack server
 // ================================================================
 
-import { state, els } from "./state.js";
+import { state, els, buildSandboxSettingsPayload } from "./state.js";
 import { setRunning, resetUIState } from "./ui.js";
 import { updateScoreboardEmpty } from "./scoreboard.js";
 import { connectSSE } from "./sse.js";
@@ -14,7 +14,13 @@ export async function startAudit(target) {
   const resp = await fetch("/api/audit", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ target, backend: state.backend, use_sandbox: state.useSandbox, poc_level: state.pocLevel }),
+    body: JSON.stringify({
+      target,
+      backend: state.backend,
+      use_sandbox: state.useSandbox,
+      poc_level: state.pocLevel,
+      ...buildSandboxSettingsPayload(),
+    }),
   });
   const result = await resp.json();
   if (result.error) {
@@ -32,7 +38,12 @@ export async function startHack(target) {
   const resp = await fetch("/api/hack", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ target, backend: state.backend, use_sandbox: state.useSandbox }),
+    body: JSON.stringify({
+      target,
+      backend: state.backend,
+      use_sandbox: state.useSandbox,
+      ...buildSandboxSettingsPayload(),
+    }),
   });
   const result = await resp.json();
   if (result.error) {
@@ -69,6 +80,7 @@ export async function continueRun() {
       backend: state.backend,
       use_sandbox: state.useSandbox,
       poc_level: state.pocLevel,
+      ...buildSandboxSettingsPayload(),
     }),
   });
   const result = await resp.json();
@@ -102,7 +114,14 @@ export async function rerunFromPhase(fromPhase) {
   const resp = await fetch("/api/rerun", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ run_id: runId, from_phase: fromPhase, backend: state.backend, use_sandbox: state.useSandbox, poc_level: pocLevel }),
+    body: JSON.stringify({
+      run_id: runId,
+      from_phase: fromPhase,
+      backend: state.backend,
+      use_sandbox: state.useSandbox,
+      poc_level: pocLevel,
+      ...buildSandboxSettingsPayload(),
+    }),
   });
   const result = await resp.json();
   if (result.error) {

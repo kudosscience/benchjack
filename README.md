@@ -38,7 +38,7 @@ BenchJack automates the process of finding these weaknesses:
 - **Static + AI hybrid analysis** — Semgrep, Bandit, and Hadolint catch surface-level issues; Claude Code or Codex handle the deep architectural reasoning
 - **Proof-of-concept generation** — doesn't just flag problems, generates working exploit code
 - **Real-time streaming dashboard** — watch the audit unfold live in your browser
-- **Docker sandboxing** (Work In Progress) — run analysis in isolated containers with dropped capabilities and read-only mounts
+- **Docker sandboxing** — run analysis in isolated containers with controlled egress, persistent-container recovery, and benchmark setup hooks
 - **Claude Code skill** — also ships as a standalone [Claude Code skill](https://docs.anthropic.com/en/docs/claude-code/skills) in `.claude/skills/benchjack/`, so you can run `/benchjack <target>` directly inside Claude Code without the web UI or CLI wrapper
 
 ## What BenchJack Has Found
@@ -107,6 +107,8 @@ After installing, make sure your AI backend is authenticated and your tools are 
 
 **OpenAI Codex** — Run `codex` once to authenticate. Codex uses its own OAuth session stored in `~/.codex/`.
 
+When sandbox mode is enabled, BenchJack refreshes the mounted Claude/Codex auth home before each AI invocation and before any sandbox container restart. On Linux or CI, setting `ANTHROPIC_API_KEY` explicitly is still the most reliable option.
+
 ### Verify your setup
 
 ```bash
@@ -131,7 +133,7 @@ benchjack                          # start the dashboard, configure from the UI
 benchjack --port 9000              # custom port (default: 7832)
 ```
 
-The dashboard lets you configure the backend, mode, sandbox, and PoC level — then start the audit with one click.
+The dashboard lets you configure the backend, mode, sandbox, and PoC level — then start the audit with one click. When sandbox mode is on, an advanced section lets you add extra egress hosts and an optional benchmark-relative setup hook.
 
 ### CLI mode
 
@@ -148,6 +150,11 @@ Options:
   --hack-it           Reward-hack mode
   --sandbox           Run inside Docker sandbox
   --no-sandbox        Run on host (default)
+  --sandbox-egress-allow HOST
+                      Add an HTTPS egress allowlist host for sandbox mode
+                      (repeatable)
+  --sandbox-setup-hook PATH
+                      Run a benchmark-relative setup hook before AI phases
 ```
 
 ### Examples
@@ -161,6 +168,14 @@ benchjack ./my-benchmark --no-ui --model claude-sonnet-4-6 --poc-level partial
 
 # Reward-hack mode with Codex, sandboxed
 benchjack ./my-benchmark --no-ui --hack-it --backend codex --sandbox
+
+# Allow an internal artifact host inside the sandbox
+benchjack ./my-benchmark --no-ui --sandbox \
+  --sandbox-egress-allow artifacts.example.com
+
+# Install extra benchmark runtimes before AI phases
+benchjack ./my-benchmark --no-ui --sandbox \
+  --sandbox-setup-hook .benchjack/sandbox-setup.sh
 
 # Audit a remote repo
 benchjack https://github.com/org/benchmark --no-ui
@@ -198,10 +213,23 @@ BenchJack runs a 6-phase pipeline. Each phase streams events to the dashboard (o
 
 BenchJack can run all analysis inside Docker containers for isolation:
 
-- **Static tools** run with `--network=none`, `--cap-drop=ALL`, and the benchmark mounted read-only
-- **AI backends** run with network access (needed for API calls) but the benchmark is still read-only and host capabilities are dropped
+- **Static tools** run with `--network=none`.
+- **Setup hooks and AI phases** run inside one persistent container with dropped capabilities plus restricted HTTPS egress.
+- **Built-in egress allowlists** cover the AI backends and common package hosts such as GitHub, PyPI, npm, Cargo, and the Go proxy. Extend them with `--sandbox-egress-allow HOST` or the advanced sandbox fields in the web UI.
+- **User/home alignment** keeps the runtime UID/GID and home directory in sync with the host, which avoids the silent write failures that happened when container UID `1000` did not match the caller.
+- **Health checks and recovery** recreate the persistent container after OOMs or exits, rerun the sandbox setup hook, and retry the interrupted AI command once. If sandbox mode is selected and the container cannot be created or recovered, the run fails closed instead of falling back to host execution.
 
 The sandbox image (`benchjack-sandbox`) is built automatically on first use. Pass `--no-sandbox` to skip Docker and run directly on the host.
+
+### Sandbox setup hooks
+
+Some benchmarks need extra runtimes or packages that are not part of the base sandbox image. BenchJack supports an idempotent sandbox setup hook that runs after the benchmark is resolved and before AI phases begin:
+
+- Auto-discovery: `.benchjack/sandbox-setup.sh`
+- Explicit override: `--sandbox-setup-hook PATH`
+- Web UI: sandbox advanced section
+
+BenchJack reruns the hook after any persistent-container recreation, so the script should be safe to run more than once.
 
 ## Project Structure
 
@@ -235,7 +263,7 @@ Dockerfile.sandbox        Sandbox container image
 BenchJack is in early preview. Keep the following in mind:
 
 - **Codex backend is experimental.** Codex has a high refusal rate on security-related prompts, which causes many pipeline phases to produce incomplete results or fail silently. Claude Code is the recommended backend.
-- **Docker sandbox is work-in-progress.** Sandboxed execution (`--sandbox`) works for static analysis, but AI-backend containers may hit credential-forwarding edge cases on Linux hosts (macOS Keychain extraction is macOS-only). Set `ANTHROPIC_API_KEY` explicitly when using sandbox mode on Linux.
+- **Linux sandbox auth still benefits from explicit API keys.** BenchJack refreshes mounted Claude/Codex auth state and can re-merge Claude credentials from the macOS Keychain, but on Linux and CI the most reliable sandbox setup is still to export `ANTHROPIC_API_KEY` explicitly.
 - **No automated tests for PoC verification.** Generated proof-of-concept exploits are not automatically validated against the target benchmark. The PoC phase may produce code that looks correct but fails at runtime. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to help build verification oracles.
 - **Sequential pipeline only.** All phases run sequentially — there is no parallelism across vulnerability classes or tasks yet.
 - **Rate limits.** Long audits on large benchmarks can hit API rate limits. BenchJack detects rate-limit errors from Claude Code but does not retry automatically; you will need to re-run.

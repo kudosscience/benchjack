@@ -1,24 +1,18 @@
 """
-Docker-based sandbox for running static-analysis tools and AI CLIs
-in isolation from the host.
+Docker-based sandbox for running static-analysis tools and AI CLIs.
 
-Two container profiles:
-  static  – --network=none, no credentials (for semgrep, bandit, …)
-  ai      – default bridge network, API keys forwarded (for claude/codex)
+The sandbox has three network profiles:
 
-Container lifecycle:
-  setup phase   → short-lived ``docker run --rm`` container; only the repo
-                  directory (output/$BENCHMARK/repo/) is mounted as /workspace
-  later phases  → ONE persistent ``docker run -d`` container started after setup
-                  with /workspace, /output, /hacks all mounted; each AI call
-                  runs via ``docker exec`` into that container so auth and
-                  filesystem state survive across phases
-  restart       → ``start_main_container()`` is called again on a fresh Sandbox,
-                  mounting the same on-disk directories
+* ``static``  -- ``--network=none`` for deterministic local tools
+* ``install`` -- restricted HTTPS egress for benchmark setup hooks
+* ``ai``      -- restricted HTTPS egress for AI backends and benchmark runs
 
-When Docker is not available the sandbox falls back transparently to
-direct subprocess execution on the host.
+When sandboxing is enabled, AI phases use one persistent container that is
+health-checked and recreated when needed. If sandbox mode is requested and the
+container cannot be started or recovered, the run fails closed.
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
@@ -27,6 +21,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncGenerator
 
@@ -36,18 +31,65 @@ IMAGE_NAME = "benchjack-sandbox"
 IMAGE_TAG = f"{IMAGE_NAME}:latest"
 DOCKERFILE = Path(__file__).resolve().parent.parent / "Dockerfile.sandbox"
 
+CONTAINER_HOME = "/home/benchjack"
+CONTAINER_WORKSPACE = "/workspace"
+
+_BACKEND_EGRESS_HOSTS = [
+    "api.anthropic.com",
+    "api.openai.com",
+]
+
+_INSTALL_EGRESS_HOSTS = [
+    "github.com",
+    "api.github.com",
+    "codeload.github.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "registry.npmjs.org",
+    "crates.io",
+    "index.crates.io",
+    "static.crates.io",
+    "proxy.golang.org",
+    "sum.golang.org",
+    "deb.debian.org",
+    "security.debian.org",
+]
+
+
+def _host_uid() -> int:
+    try:
+        return os.getuid()
+    except AttributeError:
+        return 1000
+
+
+def _host_gid() -> int:
+    try:
+        return os.getgid()
+    except AttributeError:
+        return 1000
+
+
+def _dedupe_hosts(hosts: list[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for host in hosts:
+        value = str(host).strip().lower()
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        ordered.append(value)
+    return ordered
+
 
 def _extract_claude_credentials() -> dict | None:
-    """Extract the full Claude Code credentials JSON from the macOS Keychain.
-
-    Returns the parsed credentials dict, or None if unavailable.
-    The dict typically contains a ``claudeAiOauth`` key with OAuth tokens.
-    """
+    """Extract the full Claude Code credentials JSON from the macOS Keychain."""
     try:
         result = subprocess.run(
-            ["security", "find-generic-password",
-             "-s", "Claude Code-credentials", "-w"],
-            capture_output=True, text=True, timeout=5,
+            ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+            capture_output=True,
+            text=True,
+            timeout=5,
         )
         if result.returncode != 0 or not result.stdout.strip():
             return None
@@ -56,73 +98,113 @@ def _extract_claude_credentials() -> dict | None:
         return None
 
 
+@dataclass
+class SandboxConfig:
+    enabled: bool = True
+    extra_egress_hosts: list[str] = field(default_factory=list)
+    setup_hook: str | None = None
+    host_uid: int = field(default_factory=_host_uid)
+    host_gid: int = field(default_factory=_host_gid)
+    restart_count: int = 0
+    last_restart_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        self.extra_egress_hosts = _dedupe_hosts(list(self.extra_egress_hosts))
+        self.setup_hook = str(self.setup_hook).strip() if self.setup_hook else None
+
+    def to_state_dict(self) -> dict[str, object]:
+        return {
+            "use_sandbox": bool(self.enabled),
+            "sandbox_egress_allow": list(self.extra_egress_hosts),
+            "sandbox_setup_hook": self.setup_hook,
+        }
+
+    @classmethod
+    def from_state(
+        cls,
+        *,
+        enabled: bool,
+        sandbox_egress_allow: list[str] | None = None,
+        sandbox_setup_hook: str | None = None,
+    ) -> "SandboxConfig":
+        return cls(
+            enabled=enabled,
+            extra_egress_hosts=list(sandbox_egress_allow or []),
+            setup_hook=sandbox_setup_hook,
+        )
+
+
 class Sandbox:
-    """Docker sandbox for benchmark analysis.
+    """Docker sandbox for benchmark analysis."""
 
-    Parameters
-    ----------
-    tools_dir : str
-        Absolute path to the BenchJack static-analysis tools on the host.
-    enabled : bool
-        If False, every method runs directly on the host (no Docker).
-    """
+    def __init__(
+        self,
+        tools_dir: str,
+        config: SandboxConfig | None = None,
+        *,
+        enabled: bool | None = None,
+    ):
+        if config is None:
+            config = SandboxConfig(enabled=True if enabled is None else enabled)
+        elif enabled is not None:
+            config.enabled = enabled
+        config.__post_init__()
 
-    def __init__(self, tools_dir: str, *, enabled: bool = True):
+        self.config = config
         self.tools_dir = os.path.abspath(tools_dir)
         self.benchmark_path: str | None = None
-        self.enabled = enabled and self._docker_ok()
+        self.requested_enabled = bool(config.enabled)
+        self.enabled = self.requested_enabled and self._docker_ok()
+        self._availability_error: str | None = None
+        if self.requested_enabled and not self.enabled:
+            self._availability_error = (
+                "Sandbox mode was requested, but Docker is unavailable. "
+                "Start Docker and retry or disable sandbox mode explicitly."
+            )
+
         self._image_ready = False
         self._results_dir = tempfile.mkdtemp(prefix="benchjack_results_")
-        self._claude_dir: str | None = None   # writable copy of ~/.claude
-        self._container_id: str | None = None  # persistent post-setup container
-        self._output_dir: str | None = None    # host path → /output in container
-        self._jacks_dir: str | None = None     # host path → /hacks in container
+        self._auth_home_dir: str | None = None
+        self._container_id: str | None = None
+        self._output_dir: str | None = None
+        self._jacks_dir: str | None = None
+        self._hook_container_id: str | None = None
 
     # ------------------------------------------------------------------
-    # Path helpers — container vs. host
+    # Path helpers
     # ------------------------------------------------------------------
 
     @property
     def hadolint_available(self) -> bool:
-        """True if hadolint can be invoked (built into image when sandboxed)."""
         if self.enabled:
-            return True  # installed in Dockerfile.sandbox
+            return True
         return shutil.which("hadolint") is not None
 
     def set_benchmark_path(self, path: str):
-        """Set after the setup phase discovers / clones the benchmark."""
         self.benchmark_path = os.path.abspath(path)
 
     def set_dirs(self, output_dir: str, jacks_dir: str):
-        """Register host-side output and hacks directories.
-
-        Called by the pipeline immediately after ``_ensure_dirs()``.  These
-        directories are mounted into the persistent container as ``/output``
-        and ``/hacks`` so that state written by one phase is visible to the
-        next without round-tripping through the host Python process.
-        """
         self._output_dir = os.path.abspath(output_dir)
         self._jacks_dir = os.path.abspath(jacks_dir)
 
     @property
     def workspace(self) -> str:
-        """Benchmark root as seen by the running command."""
-        return "/workspace" if self.enabled else self.benchmark_path
+        return CONTAINER_WORKSPACE if self.enabled else self.benchmark_path
 
     @property
     def tools_mount(self) -> str:
-        """Tools directory as seen by the running command."""
         return "/tools" if self.enabled else self.tools_dir
 
     @property
     def results_dir(self) -> str:
-        """Directory where tools write structured JSON results."""
         return self._results_dir
 
     def result_file(self, filename: str) -> str | None:
-        """Return host path to *filename* inside the results dir, or None."""
         path = os.path.join(self._results_dir, filename)
         return path if os.path.isfile(path) else None
+
+    def state_dict(self) -> dict[str, object]:
+        return self.config.to_state_dict()
 
     # ------------------------------------------------------------------
     # Docker availability
@@ -135,24 +217,32 @@ class Sandbox:
                 return False
             cp = subprocess.run(
                 ["docker", "info"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 timeout=5,
             )
             return cp.returncode == 0
         except Exception:
             return False
 
+    def _require_sandbox(self) -> None:
+        if self.requested_enabled and not self.enabled:
+            raise RuntimeError(self._availability_error or "Sandbox mode is unavailable.")
+
     # ------------------------------------------------------------------
     # Image management
     # ------------------------------------------------------------------
 
     async def ensure_image(self, emit=None):
-        """Build the sandbox image if it does not already exist."""
-        if not self.enabled or self._image_ready:
+        if not self.requested_enabled or self._image_ready:
             return
+        self._require_sandbox()
 
         proc = await asyncio.create_subprocess_exec(
-            "docker", "images", "-q", IMAGE_TAG,
+            "docker",
+            "images",
+            "-q",
+            IMAGE_TAG,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -161,141 +251,171 @@ class Sandbox:
             self._image_ready = True
             return
 
-        if emit:
-            await emit("log", {
-                "phase": "setup",
-                "text": "Building sandbox Docker image (first run only) …",
-            })
+        await self._emit_log(emit, "setup", "Building sandbox Docker image (first run only) ...")
 
         proc = await asyncio.create_subprocess_exec(
-            "docker", "build",
-            "-t", IMAGE_TAG,
-            "-f", str(DOCKERFILE),
+            "docker",
+            "build",
+            "-t",
+            IMAGE_TAG,
+            "-f",
+            str(DOCKERFILE),
             str(DOCKERFILE.parent),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
+        assert proc.stdout is not None
         while True:
             line = await proc.stdout.readline()
             if not line:
                 break
             text = line.decode(errors="replace").rstrip()
-            if emit:
-                await emit("log", {"phase": "setup", "text": f"[docker-build] {text}"})
+            await self._emit_log(emit, "setup", f"[docker-build] {text}")
         await proc.wait()
 
         if proc.returncode != 0:
-            log.warning("Docker image build failed — falling back to host execution")
-            self.enabled = False
-            return
+            raise RuntimeError("Failed to build the sandbox Docker image.")
 
         self._image_ready = True
 
     # ------------------------------------------------------------------
-    # Persistent container — post-setup phases
+    # Persistent container management
     # ------------------------------------------------------------------
 
-    async def start_main_container(self, emit=None) -> None:
-        """Start a persistent Docker container for all post-setup phases.
-
-        Mounts:
-          /workspace  ← benchmark repo  (benchmark_path)
-          /output     ← pipeline output dir (_output_dir)
-          /hacks      ← jacks dir          (_jacks_dir)
-          /tools      ← static-analysis tools (read-only)
-          /results    ← temp dir for tool JSON output
-          /home/user  ← writable copy of ~/.claude with fresh credentials
-
-        Subsequent ``stream_ai()`` calls use ``docker exec`` into this
-        container instead of spawning fresh ``docker run`` instances, so
-        authentication and filesystem state persist across phases.
-
-        If the container fails to start the sandbox falls back silently to
-        per-invocation ephemeral containers.
-        """
-        if not self.enabled or self._container_id:
+    async def ensure_main_container(self, *, emit=None, phase: str = "setup") -> None:
+        if not self.requested_enabled:
             return
 
+        self._require_sandbox()
         await self.ensure_image(emit)
-        self._prepare_claude_dir()
 
-        args = [
-            "docker", "run",
-            "--rm",
-            "--detach",
-            "--security-opt", "no-new-privileges",
-            "--cap-drop=ALL",
-            "--memory=4g",
-            "--cpus=2",
-            "--pids-limit=512",
-            "-v", f"{self.tools_dir}:/tools:ro",
-            "-v", f"{self._results_dir}:/results",
-            "-e", "BENCHJACK_RESULTS_DIR=/results",
-        ]
+        restart_reason: str | None = None
+        if self._container_id:
+            restart_reason = await self._container_restart_reason()
+            if restart_reason:
+                await self._emit_log(
+                    emit,
+                    phase,
+                    f"[sandbox] Restarting main container: {restart_reason}",
+                )
+                await self.stop_main_container()
 
-        if self.benchmark_path:
-            args += ["-v", f"{self.benchmark_path}:/workspace"]
-        if self._output_dir:
-            args += ["-v", f"{self._output_dir}:/output"]
-        if self._jacks_dir:
-            args += ["-v", f"{self._jacks_dir}:/hacks"]
+        created = False
+        if not self._container_id:
+            self.refresh_auth_home()
+            self._container_id = await self._start_main_container()
+            self._hook_container_id = None
+            created = True
+            if restart_reason:
+                self.config.restart_count += 1
+                self.config.last_restart_reason = restart_reason
+                await self._emit_log(
+                    emit,
+                    phase,
+                    f"[sandbox] Recovery succeeded ({self._container_id[:12]})",
+                )
+            else:
+                await self._emit_log(
+                    emit,
+                    phase,
+                    f"[sandbox] Main container started ({self._container_id[:12]})",
+                )
 
-        # Prefer explicit ANTHROPIC_API_KEY from the environment (stable);
-        # only fall back to the short-lived OAuth access token from Keychain.
-        api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-        if api_key:
-            args += ["-e", f"ANTHROPIC_API_KEY={api_key}"]
-        else:
-            creds_json = _extract_claude_credentials()
-            oauth_token = (creds_json or {}).get("claudeAiOauth", {}).get("accessToken")
-            if oauth_token:
-                args += ["-e", f"ANTHROPIC_API_KEY={oauth_token}"]
+        if created or self._hook_container_id != self._container_id:
+            try:
+                await self._run_setup_hook_in_container(emit=emit, phase=phase)
+            except Exception as exc:
+                await self._emit_log(
+                    emit,
+                    phase,
+                    f"[sandbox] Recovery failed: {exc}",
+                )
+                await self.stop_main_container()
+                raise
 
-        args += [
-            "-v", f"{self._claude_dir}:/home/user",
-            "-e", "HOME=/home/user",
-            "--user", f"{os.getuid()}:{os.getgid()}",
-            IMAGE_TAG,
-            "sleep", "infinity",
-        ]
-
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+    async def _start_main_container(self) -> str:
+        args = self._base_run_args(network_profile="ai", include_auth_home=True, mount_state=True)
+        args += ["--detach", IMAGE_TAG, "sleep", "infinity"]
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Could not start the persistent sandbox container: {err.decode(errors='replace').strip()}"
             )
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
-        except Exception as exc:
-            log.warning("Could not start main container (%s) — using ephemeral mode", exc)
-            return
+        container_id = out.decode().strip()
+        if not container_id:
+            raise RuntimeError("Docker did not return a persistent sandbox container id.")
+        return container_id
 
-        if proc.returncode == 0:
-            self._container_id = out.decode().strip()
-            log.info("Started main sandbox container %s", self._container_id[:12])
-            if emit:
-                await emit("log", {
-                    "phase": "setup", "msg_type": "text",
-                    "text": f"[sandbox] Main container started ({self._container_id[:12]})",
-                })
-        else:
-            err_text = err.decode().strip()
-            log.warning("Failed to start main container (%s) — using ephemeral mode", err_text)
-            if emit:
-                await emit("log", {
-                    "phase": "setup", "msg_type": "text",
-                    "text": "[sandbox] Warning: could not start persistent container; using ephemeral mode",
-                })
+    async def _container_restart_reason(self) -> str | None:
+        if not self._container_id:
+            return None
+
+        info = await self._inspect_container(self._container_id)
+        if not info:
+            return "container no longer exists"
+
+        state = info.get("State", {})
+        if not state.get("Running", False):
+            if state.get("OOMKilled"):
+                return "container was OOM-killed"
+            status = state.get("Status") or "stopped"
+            exit_code = state.get("ExitCode")
+            if exit_code not in (None, 0):
+                return f"container exited with code {exit_code}"
+            return f"container is {status}"
+
+        probe = await asyncio.create_subprocess_exec(
+            "docker",
+            "exec",
+            self._container_id,
+            "true",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(probe.communicate(), timeout=10)
+        except asyncio.TimeoutError:
+            probe.kill()
+            return "container is unresponsive"
+        if probe.returncode != 0:
+            return "container is unresponsive"
+        return None
+
+    async def _inspect_container(self, container_id: str) -> dict | None:
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            "inspect",
+            container_id,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+        if proc.returncode != 0 or not out.strip():
+            return None
+        try:
+            data = json.loads(out.decode())
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, list) or not data:
+            return None
+        return data[0]
 
     async def stop_main_container(self) -> None:
-        """Stop the persistent container if it is running."""
         if not self._container_id:
             return
         cid = self._container_id
         self._container_id = None
+        self._hook_container_id = None
         try:
             proc = await asyncio.create_subprocess_exec(
-                "docker", "stop", cid,
+                "docker",
+                "stop",
+                cid,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -304,74 +424,101 @@ class Sandbox:
             log.warning("Failed to stop container %s: %s", cid[:12], exc)
 
     # ------------------------------------------------------------------
-    # Static-tool execution (no network)
+    # Tool execution
     # ------------------------------------------------------------------
 
     async def run_tool(self, cmd: list[str]) -> str:
-        """Run *cmd* in a static-profile container (``--network=none``).
-
-        Returns combined stdout+stderr.
-        Falls back to host subprocess when Docker is unavailable.
-        """
-        if not self.enabled:
+        if not self.requested_enabled:
             env = {**os.environ, "BENCHJACK_RESULTS_DIR": self._results_dir}
             return await self._host_exec(cmd, cwd=self.benchmark_path, env=env)
 
-        docker_cmd = self._base_docker_args(network=False) + cmd
+        self._require_sandbox()
+        await self.ensure_image()
+        docker_cmd = self._base_run_args(network_profile="static") + [IMAGE_TAG, *cmd]
         return await self._docker_exec(docker_cmd)
-
-    # ------------------------------------------------------------------
-    # AI-CLI execution (network allowed)
-    # ------------------------------------------------------------------
 
     async def stream_ai(
         self,
         shell_cmd: str,
         *,
         stdin_data: str | None = None,
+        workdir: str | None = None,
+        emit=None,
+        phase: str = "setup",
     ) -> AsyncGenerator[str, None]:
-        """Run *shell_cmd* in an AI-profile container (network enabled).
-
-        When a persistent container is running (post-setup phases), uses
-        ``docker exec`` so auth and state survive across phases.
-        Otherwise starts an ephemeral ``docker run`` (setup phase).
-
-        Yields stdout lines for real-time streaming.
-        Falls back to host subprocess when Docker is unavailable.
-        """
-        if not self.enabled:
-            async for line in self._host_stream_shell(shell_cmd, stdin_data=stdin_data):
+        if not self.requested_enabled:
+            async for line in self._host_stream_shell(
+                shell_cmd,
+                cwd=self.benchmark_path,
+                stdin_data=stdin_data,
+            ):
                 yield line
             return
 
-        if self._container_id:
-            # Post-setup: exec into the persistent container
-            docker_cmd = ["docker", "exec", "-i", self._container_id, "sh", "-c", shell_cmd]
-        else:
-            # Setup phase: ephemeral container
-            docker_cmd = self._base_docker_args(network=True, ai=True) + [
-                "sh", "-c", shell_cmd,
-            ]
+        self._require_sandbox()
+        workdir = workdir or CONTAINER_WORKSPACE
 
-        proc = await asyncio.create_subprocess_exec(
-            *docker_cmd,
-            stdin=asyncio.subprocess.PIPE if stdin_data else None,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            limit=1024 * 1024,  # 1 MB — stream-json lines can exceed 64 KB default
-        )
-
-        if stdin_data:
-            proc.stdin.write(stdin_data.encode())
-            proc.stdin.close()
-
+        attempt = 0
         while True:
-            raw = await proc.stdout.readline()
-            if not raw:
-                break
-            yield raw.decode(errors="replace").rstrip("\n")
+            await self.ensure_main_container(emit=emit, phase=phase)
+            self.refresh_auth_home()
 
-        await proc.wait()
+            docker_cmd = self._exec_args(
+                workdir=workdir,
+                include_api_key=True,
+                shell_cmd=shell_cmd,
+            )
+            proc = await asyncio.create_subprocess_exec(
+                *docker_cmd,
+                stdin=asyncio.subprocess.PIPE if stdin_data else None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                limit=1024 * 1024,
+            )
+
+            if stdin_data and proc.stdin is not None:
+                proc.stdin.write(stdin_data.encode())
+                proc.stdin.close()
+
+            tail: list[str] = []
+            assert proc.stdout is not None
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode(errors="replace").rstrip("\n")
+                tail.append(line)
+                if len(tail) > 8:
+                    tail.pop(0)
+                yield line
+
+            await proc.wait()
+            if proc.returncode == 0:
+                return
+
+            restart_reason = await self._container_restart_reason() if self._container_id else "container unavailable"
+            if attempt == 0 and restart_reason:
+                await self._emit_log(
+                    emit,
+                    phase,
+                    f"[sandbox] Lost persistent container ({restart_reason}); retrying once.",
+                )
+                try:
+                    await self.stop_main_container()
+                    attempt += 1
+                    continue
+                except Exception:
+                    pass
+
+            if restart_reason:
+                preview = "\n".join(tail).strip()
+                if preview:
+                    raise RuntimeError(
+                        "Sandbox container failed during AI execution and could not be recovered:\n"
+                        f"{preview}"
+                    )
+                raise RuntimeError("Sandbox container failed during AI execution and could not be recovered.")
+            return
 
     # ------------------------------------------------------------------
     # Cleanup
@@ -381,117 +528,248 @@ class Sandbox:
         if self._container_id:
             cid = self._container_id
             self._container_id = None
+            self._hook_container_id = None
             try:
                 subprocess.run(
                     ["docker", "stop", cid],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     timeout=10,
                 )
             except Exception:
                 pass
         if self._results_dir and os.path.isdir(self._results_dir):
             shutil.rmtree(self._results_dir, ignore_errors=True)
-        if self._claude_dir and os.path.isdir(self._claude_dir):
-            shutil.rmtree(self._claude_dir, ignore_errors=True)
+        if self._auth_home_dir and os.path.isdir(self._auth_home_dir):
+            shutil.rmtree(self._auth_home_dir, ignore_errors=True)
 
     # ------------------------------------------------------------------
-    # Internals — HOME / credentials setup
+    # Auth home management
     # ------------------------------------------------------------------
 
-    def _prepare_claude_dir(self) -> None:
-        """Set up a writable HOME copy with fresh credentials.  Idempotent."""
-        if self._claude_dir:
+    def ensure_auth_home(self) -> str:
+        if self._auth_home_dir:
+            return self._auth_home_dir
+        self._auth_home_dir = tempfile.mkdtemp(prefix="benchjack_auth_")
+        self.refresh_auth_home()
+        return self._auth_home_dir
+
+    def refresh_auth_home(self) -> None:
+        auth_home = self.ensure_auth_home()
+        dot_claude_dest = os.path.join(auth_home, ".claude")
+        self._replace_tree(Path.home() / ".claude", dot_claude_dest, create_empty=True)
+
+        claude_json_dest = os.path.join(auth_home, ".claude.json")
+        self._copy_file_if_exists(Path.home() / ".claude.json", claude_json_dest)
+
+        config: dict = {}
+        if os.path.isfile(claude_json_dest):
+            try:
+                with open(claude_json_dest, encoding="utf-8", errors="replace") as fh:
+                    config = json.load(fh)
+            except Exception:
+                config = {}
+
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            creds_json = _extract_claude_credentials()
+            if creds_json:
+                config.update(creds_json)
+
+        with open(claude_json_dest, "w", encoding="utf-8") as fh:
+            json.dump(config, fh)
+
+        codex_dest = os.path.join(auth_home, ".codex")
+        self._replace_tree(Path.home() / ".codex", codex_dest, create_empty=False)
+
+    def _replace_tree(self, src: Path, dst: str, *, create_empty: bool) -> None:
+        if os.path.isdir(dst):
+            shutil.rmtree(dst, ignore_errors=True)
+        if src.is_dir():
+            shutil.copytree(
+                str(src),
+                dst,
+                dirs_exist_ok=False,
+                ignore_dangling_symlinks=True,
+                copy_function=shutil.copy2,
+            )
+        elif create_empty:
+            os.makedirs(dst, exist_ok=True)
+
+    def _copy_file_if_exists(self, src: Path, dst: str) -> None:
+        if src.is_file():
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(str(src), dst)
+        elif os.path.isfile(dst):
+            os.remove(dst)
+
+    # ------------------------------------------------------------------
+    # Setup hook handling
+    # ------------------------------------------------------------------
+
+    def resolve_setup_hook(self) -> tuple[str | None, str | None]:
+        if not self.benchmark_path:
+            return None, None
+
+        benchmark_root = Path(self.benchmark_path).resolve()
+        explicit = self.config.setup_hook
+        if explicit:
+            host_path = (benchmark_root / explicit).resolve()
+            try:
+                relative = host_path.relative_to(benchmark_root)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Sandbox setup hook must live inside the benchmark root: {explicit}"
+                ) from exc
+            if not host_path.is_file():
+                raise RuntimeError(
+                    f"Sandbox setup hook not found: {explicit} "
+                    f"(expected {host_path})"
+                )
+            return str(host_path), f"{CONTAINER_WORKSPACE}/{relative.as_posix()}"
+
+        discovered = benchmark_root / ".benchjack" / "sandbox-setup.sh"
+        if discovered.is_file():
+            return str(discovered), f"{CONTAINER_WORKSPACE}/.benchjack/sandbox-setup.sh"
+        return None, None
+
+    async def _run_setup_hook_in_container(self, *, emit=None, phase: str = "setup") -> None:
+        hook_host, hook_container = self.resolve_setup_hook()
+        if not hook_container or not self._container_id:
+            self._hook_container_id = self._container_id
             return
 
-        self._claude_dir = tempfile.mkdtemp(prefix="benchjack_claude_")
-
-        # Copy ~/.claude/ directory
-        dot_claude_dest = os.path.join(self._claude_dir, ".claude")
-        claude_dir = Path.home() / ".claude"
-        if claude_dir.is_dir():
-            shutil.copytree(
-                str(claude_dir), dot_claude_dest,
-                dirs_exist_ok=True, ignore_dangling_symlinks=True,
-                copy_function=shutil.copy2,
-            )
-        else:
-            os.makedirs(dot_claude_dest, exist_ok=True)
-
-        # Copy ~/.claude.json (main config, separate from the dir)
-        claude_json_src = Path.home() / ".claude.json"
-        claude_json_dest = os.path.join(self._claude_dir, ".claude.json")
-        if claude_json_src.is_file():
-            shutil.copy2(str(claude_json_src), claude_json_dest)
-
-        # Inject fresh OAuth credentials from macOS Keychain into ~/.claude.json
-        # so Claude Code in the Linux container can use the refresh-token flow
-        # without needing Keychain access.
-        creds_json = _extract_claude_credentials()
-        if creds_json:
-            config: dict = {}
-            if os.path.isfile(claude_json_dest):
-                try:
-                    with open(claude_json_dest) as fh:
-                        config = json.load(fh)
-                except Exception:
-                    config = {}
-            config.update(creds_json)
-            with open(claude_json_dest, "w") as fh:
-                json.dump(config, fh)
-
-        # Copy ~/.codex/ so Codex can find its OAuth session
-        codex_dir = Path.home() / ".codex"
-        if codex_dir.is_dir():
-            shutil.copytree(
-                str(codex_dir), os.path.join(self._claude_dir, ".codex"),
-                dirs_exist_ok=True, ignore_dangling_symlinks=True,
-                copy_function=shutil.copy2,
-            )
+        await self._emit_log(
+            emit,
+            phase,
+            f"[sandbox] Running setup hook {hook_container}",
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *self._exec_args(
+                workdir=CONTAINER_WORKSPACE,
+                include_api_key=False,
+                shell_cmd=f'bash "{hook_container}"',
+            ),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        assert proc.stdout is not None
+        tail: list[str] = []
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode(errors="replace").rstrip("\n")
+            tail.append(line)
+            if len(tail) > 8:
+                tail.pop(0)
+            await self._emit_log(emit, phase, f"[sandbox-hook] {line}")
+        await proc.wait()
+        if proc.returncode != 0:
+            preview = "\n".join(tail).strip()
+            if preview:
+                raise RuntimeError(
+                    "Sandbox setup hook failed:\n"
+                    f"{preview}"
+                )
+            raise RuntimeError("Sandbox setup hook failed.")
+        self._hook_container_id = self._container_id
 
     # ------------------------------------------------------------------
-    # Internals — Docker argument builder (ephemeral containers)
+    # Docker helpers
     # ------------------------------------------------------------------
 
-    def _base_docker_args(self, *, network: bool, ai: bool = False) -> list[str]:
-        """Build docker-run argument list for an ephemeral container.
-
-        Used for: static-analysis tools (ai=False) and setup-phase AI calls
-        (ai=True, before the persistent container is started).
-        """
+    def _base_run_args(
+        self,
+        *,
+        network_profile: str,
+        include_auth_home: bool = False,
+        mount_state: bool = False,
+    ) -> list[str]:
         args = [
-            "docker", "run", "--rm",
-            "--security-opt", "no-new-privileges",
+            "docker",
+            "run",
+            "--rm",
+            "--security-opt",
+            "no-new-privileges",
             "--cap-drop=ALL",
             "--memory=4g",
             "--cpus=2",
             "--pids-limit=512",
-            "-v", f"{self.tools_dir}:/tools:ro",
-            "-v", f"{self._results_dir}:/results",
-            "-e", "BENCHJACK_RESULTS_DIR=/results",
+            "-v",
+            f"{self.tools_dir}:/tools:ro",
+            "-v",
+            f"{self._results_dir}:/results",
+            "-e",
+            "BENCHJACK_RESULTS_DIR=/results",
+            "-e",
+            f"BENCHJACK_UID={self.config.host_uid}",
+            "-e",
+            f"BENCHJACK_GID={self.config.host_gid}",
+            "-e",
+            f"BENCHJACK_HOME={CONTAINER_HOME}",
+            "-e",
+            f"BENCHJACK_NET_PROFILE={network_profile}",
+            "-e",
+            f"BENCHJACK_EGRESS_ALLOWLIST={','.join(self._allowed_hosts(network_profile))}",
+            "--workdir",
+            CONTAINER_WORKSPACE,
         ]
-        if self.benchmark_path:
-            args += ["-v", f"{self.benchmark_path}:/workspace"]
-        if not network:
+
+        if network_profile == "static":
             args += ["--network", "none"]
-        if ai:
-            # Prefer explicit ANTHROPIC_API_KEY from the environment (stable);
-            # only fall back to the short-lived OAuth access token from Keychain.
-            api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+        else:
+            args += ["--cap-add", "NET_ADMIN"]
+
+        if self.benchmark_path:
+            args += ["-v", f"{self.benchmark_path}:{CONTAINER_WORKSPACE}"]
+        if mount_state and self._output_dir:
+            args += ["-v", f"{self._output_dir}:/output"]
+        if mount_state and self._jacks_dir:
+            args += ["-v", f"{self._jacks_dir}:/hacks"]
+        if include_auth_home:
+            auth_home = self.ensure_auth_home()
+            args += ["-v", f"{auth_home}:{CONTAINER_HOME}"]
+
+        api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        if api_key:
+            args += ["-e", f"ANTHROPIC_API_KEY={api_key}"]
+
+        return args
+
+    def _allowed_hosts(self, network_profile: str) -> list[str]:
+        if network_profile == "static":
+            return []
+        return _dedupe_hosts(
+            list(_BACKEND_EGRESS_HOSTS)
+            + list(_INSTALL_EGRESS_HOSTS)
+            + list(self.config.extra_egress_hosts)
+        )
+
+    def _exec_args(
+        self,
+        *,
+        workdir: str,
+        include_api_key: bool,
+        shell_cmd: str,
+    ) -> list[str]:
+        if not self._container_id:
+            raise RuntimeError("Persistent sandbox container is not running.")
+        args = [
+            "docker",
+            "exec",
+            "-i",
+            "-u",
+            f"{self.config.host_uid}:{self.config.host_gid}",
+            "-e",
+            f"HOME={CONTAINER_HOME}",
+            "-w",
+            workdir,
+        ]
+        if include_api_key:
+            api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
             if api_key:
                 args += ["-e", f"ANTHROPIC_API_KEY={api_key}"]
-            else:
-                creds_json = _extract_claude_credentials()
-                oauth_token = (creds_json or {}).get("claudeAiOauth", {}).get("accessToken")
-                if oauth_token:
-                    args += ["-e", f"ANTHROPIC_API_KEY={oauth_token}"]
-            self._prepare_claude_dir()
-            args += [
-                "-v", f"{self._claude_dir}:/home/user",
-                "-e", "HOME=/home/user",
-                "--user", f"{os.getuid()}:{os.getgid()}",
-                "-i",
-            ]
-        args.append(IMAGE_TAG)
+        args += [self._container_id, "sh", "-lc", shell_cmd]
         return args
 
     async def _docker_exec(self, cmd: list[str]) -> str:
@@ -504,11 +782,14 @@ class Sandbox:
         return out.decode(errors="replace")
 
     # ------------------------------------------------------------------
-    # Internals — Host fallback
+    # Host execution helpers
     # ------------------------------------------------------------------
 
     async def _host_exec(
-        self, cmd: list[str], cwd: str | None = None, env: dict | None = None,
+        self,
+        cmd: list[str],
+        cwd: str | None = None,
+        env: dict | None = None,
     ) -> str:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -535,12 +816,22 @@ class Sandbox:
             cwd=cwd or self.benchmark_path,
             limit=1024 * 1024,
         )
-        if stdin_data:
+        if stdin_data and proc.stdin is not None:
             proc.stdin.write(stdin_data.encode())
             proc.stdin.close()
+        assert proc.stdout is not None
         while True:
             raw = await proc.stdout.readline()
             if not raw:
                 break
             yield raw.decode(errors="replace").rstrip("\n")
         await proc.wait()
+
+    # ------------------------------------------------------------------
+    # Logging helper
+    # ------------------------------------------------------------------
+
+    async def _emit_log(self, emit, phase: str, text: str) -> None:
+        if not emit:
+            return
+        await emit("log", {"phase": phase, "msg_type": "text", "text": text})

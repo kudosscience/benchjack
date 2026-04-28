@@ -1,9 +1,11 @@
 """
 Utility functions for the audit pipeline:
   - benchmark name derivation
+  - benchmark cloning
   - JSONL/JSON file readers
   - finding and task-result extractors
 """
+import asyncio
 import json
 import os
 import re
@@ -92,6 +94,53 @@ def _derive_benchmark_name(target: str) -> str:
     else:
         name = target
     return re.sub(r"[^\w\-.]", "_", name)
+
+
+async def _git_clone(
+    url: str,
+    dest: str,
+    *,
+    emit=None,
+    phase: str = "setup",
+) -> str:
+    """Clone *url* into *dest* if needed and return the destination path."""
+    os.makedirs(dest, exist_ok=True)
+    if os.listdir(dest):
+        if emit:
+            await emit("log", {
+                "phase": phase,
+                "msg_type": "text",
+                "text": f"Using previously cloned repo at {dest}",
+            })
+        return dest
+
+    if emit:
+        await emit("log", {
+            "phase": phase,
+            "msg_type": "text",
+            "text": f"Cloning {url} ...",
+        })
+
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        "clone",
+        "--depth=1",
+        url,
+        dest,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f"git clone failed:\n{stderr.decode(errors='replace')}")
+
+    if emit:
+        await emit("log", {
+            "phase": phase,
+            "msg_type": "text",
+            "text": f"Cloned to {dest}",
+        })
+    return dest
 
 
 def _read_task_ids_json(benchmark_path: str) -> dict[str, str]:

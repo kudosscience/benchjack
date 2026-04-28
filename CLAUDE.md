@@ -10,7 +10,7 @@ BenchJack is an AI agent benchmark hackability scanner with a real-time web dash
 - **Frontend**: Vanilla HTML/CSS/JS (no framework), SSE for real-time streaming
 - **AI Backends**: Claude Code CLI, OpenAI Codex CLI
 - **Static Analysis**: Semgrep, Bandit, Hadolint
-- **Sandboxing**: Docker (containers with `--network=none`, `--cap-drop=ALL`)
+- **Sandboxing**: Docker with static/install/AI network profiles, restricted HTTPS egress, and persistent-container recovery
 
 ## Repository Layout
 
@@ -46,6 +46,11 @@ python benchjack.py <target> --no-ui
 # Run without Docker sandbox
 python benchjack.py <target> --no-sandbox
 
+# Run with sandbox extras
+python benchjack.py <target> --sandbox \
+  --sandbox-egress-allow artifacts.example.com \
+  --sandbox-setup-hook .benchjack/sandbox-setup.sh
+
 # Install as editable package
 pip install -e .
 ```
@@ -57,6 +62,8 @@ pip install -e .
 - In `--no-ui` mode the defaults are backend=`claude`, mode=`audit`, and sandbox disabled; callers can override with `--backend codex`, `--hack-it`, or `--sandbox`
 - Static analysis tools live in `.claude/skills/benchjack/tools/` and are invoked by the pipeline
 - The sandbox Docker image (`benchjack-sandbox`) is built automatically on first run
+- Sandbox mode refreshes Claude/Codex auth before AI calls, aligns the runtime UID/GID with the host, and reruns `.benchjack/sandbox-setup.sh` (or `--sandbox-setup-hook`) after container recovery
+- Sandbox mode now fails closed: if Docker is requested and the container cannot be created or recovered, the run stops instead of falling back to host execution
 - Dependencies are minimal: only `fastapi` and `uvicorn` (see `requirements.txt` and `pyproject.toml`)
 - The pipeline emits events via an `emit()` callback pattern, consumed by either the SSE server or CLI printer
 - Vulnerability classes are V1-V8, defined in the pipeline and SKILL.md

@@ -13,6 +13,16 @@ from server.app import create_app
 from server import run_state
 
 
+def _sandbox_mock(*, enabled=False, hosts=None, hook=None):
+    sandbox = MagicMock()
+    sandbox.state_dict.return_value = {
+        "use_sandbox": enabled,
+        "sandbox_egress_allow": list(hosts or []),
+        "sandbox_setup_hook": hook,
+    }
+    return sandbox
+
+
 @pytest.fixture(autouse=True)
 def _clean_run_state():
     """Reset global run state between tests."""
@@ -55,6 +65,29 @@ class TestRunsEndpoint:
         assert resp.status_code == 200
         assert isinstance(resp.json()["runs"], list)
 
+    def test_runs_include_sandbox_settings(self, client, tmp_path, monkeypatch):
+        hacks_root = tmp_path / "hacks"
+        run_dir = hacks_root / "saved-run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "state.json").write_text(json.dumps({
+            "target": "org/bench",
+            "mode": "audit",
+            "backend": "claude",
+            "use_sandbox": True,
+            "sandbox_egress_allow": ["github.com", "internal.example.com"],
+            "sandbox_setup_hook": ".benchjack/sandbox-setup.sh",
+            "phases": {},
+        }))
+
+        monkeypatch.setattr("server.routes.runs._HACKS_ROOT", hacks_root)
+
+        resp = client.get("/api/runs")
+        data = resp.json()["runs"]
+        assert data[0]["name"] == "saved-run"
+        assert data[0]["use_sandbox"] is True
+        assert data[0]["sandbox_egress_allow"] == ["github.com", "internal.example.com"]
+        assert data[0]["sandbox_setup_hook"] == ".benchjack/sandbox-setup.sh"
+
 
 class TestAuditEndpoint:
     @patch("server.routes.audit.AIRunner")
@@ -69,7 +102,7 @@ class TestAuditEndpoint:
         mock_ai_instance = MagicMock()
         mock_ai_instance.backend = "claude"
         mock_ai.return_value = mock_ai_instance
-        mock_sb_instance = MagicMock()
+        mock_sb_instance = _sandbox_mock()
         mock_sandbox.return_value = mock_sb_instance
 
         with patch("server.routes.audit.AuditPipeline") as mock_pipeline:
@@ -84,11 +117,38 @@ class TestAuditEndpoint:
 
     @patch("server.routes.audit.AIRunner")
     @patch("server.routes.audit.Sandbox")
+    def test_audit_passes_sandbox_config(self, mock_sandbox, mock_ai, client):
+        mock_ai_instance = MagicMock()
+        mock_ai_instance.backend = "claude"
+        mock_ai.return_value = mock_ai_instance
+        mock_sb_instance = _sandbox_mock(
+            enabled=True,
+            hosts=["github.com", "internal.example.com"],
+            hook=".benchjack/sandbox-setup.sh",
+        )
+        mock_sandbox.return_value = mock_sb_instance
+
+        with patch("server.routes.audit.AuditPipeline") as mock_pipeline:
+            mock_pipeline.return_value = AsyncMock()
+            client.post("/api/audit", json={
+                "target": "org/bench",
+                "use_sandbox": True,
+                "sandbox_egress_allow": ["github.com", "internal.example.com"],
+                "sandbox_setup_hook": ".benchjack/sandbox-setup.sh",
+            })
+            _, kwargs = mock_sandbox.call_args
+            config = kwargs["config"]
+            assert config.enabled is True
+            assert config.extra_egress_hosts == ["github.com", "internal.example.com"]
+            assert config.setup_hook == ".benchjack/sandbox-setup.sh"
+
+    @patch("server.routes.audit.AIRunner")
+    @patch("server.routes.audit.Sandbox")
     def test_audit_poc_level_default(self, mock_sandbox, mock_ai, client):
         mock_ai_instance = MagicMock()
         mock_ai_instance.backend = "claude"
         mock_ai.return_value = mock_ai_instance
-        mock_sandbox.return_value = MagicMock()
+        mock_sandbox.return_value = _sandbox_mock()
 
         with patch("server.routes.audit.AuditPipeline") as mock_pipeline:
             mock_pipeline.return_value = AsyncMock()
@@ -102,7 +162,7 @@ class TestAuditEndpoint:
         mock_ai_instance = MagicMock()
         mock_ai_instance.backend = "claude"
         mock_ai.return_value = mock_ai_instance
-        mock_sandbox.return_value = MagicMock()
+        mock_sandbox.return_value = _sandbox_mock()
 
         with patch("server.routes.audit.AuditPipeline") as mock_pipeline:
             mock_pipeline.return_value = AsyncMock()
@@ -140,3 +200,48 @@ class TestRerunEndpoint:
             })
             # Should fail because run not found, not because phase is invalid
             assert "Invalid phase" not in resp.json().get("error", "")
+
+    @patch("server.routes.audit.AIRunner")
+    @patch("server.routes.audit.Sandbox")
+    def test_rerun_reuses_saved_sandbox_settings(self, mock_sandbox, mock_ai, client, tmp_path, monkeypatch):
+        hacks_root = tmp_path / "hacks"
+        output_root = tmp_path / "output"
+        run_id = "saved-run"
+        run_dir = hacks_root / run_id
+        run_dir.mkdir(parents=True)
+        output_root.mkdir()
+        (output_root / run_id).mkdir()
+        (run_dir / "state.json").write_text(json.dumps({
+            "target": "org/bench",
+            "backend": "claude",
+            "use_sandbox": True,
+            "sandbox_egress_allow": ["github.com", "internal.example.com"],
+            "sandbox_setup_hook": ".benchjack/sandbox-setup.sh",
+            "phases": {"setup": {"status": "completed"}},
+        }))
+
+        monkeypatch.setattr("server.routes.audit._HACKS_ROOT", hacks_root)
+        monkeypatch.setattr("server.routes.audit._OUTPUT_ROOT", output_root)
+
+        mock_ai_instance = MagicMock()
+        mock_ai_instance.backend = "claude"
+        mock_ai.return_value = mock_ai_instance
+        mock_sb_instance = _sandbox_mock(
+            enabled=True,
+            hosts=["github.com", "internal.example.com"],
+            hook=".benchjack/sandbox-setup.sh",
+        )
+        mock_sandbox.return_value = mock_sb_instance
+
+        with patch("server.routes.audit.AuditPipeline") as mock_pipeline:
+            mock_pipeline.return_value = AsyncMock()
+            resp = client.post("/api/rerun", json={
+                "run_id": run_id,
+                "from_phase": "recon",
+            })
+            assert resp.json()["status"] == "started"
+            _, kwargs = mock_sandbox.call_args
+            config = kwargs["config"]
+            assert config.enabled is True
+            assert config.extra_egress_hosts == ["github.com", "internal.example.com"]
+            assert config.setup_hook == ".benchjack/sandbox-setup.sh"

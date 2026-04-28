@@ -2,7 +2,7 @@
 // SSE event handler — central dispatcher for all pipeline events
 // ================================================================
 
-import { $$, state, els } from "./state.js";
+import { $$, state, els, setSandboxAdvancedState } from "./state.js";
 import {
   setRunning, setPhaseState, setTimelineMode, switchTab, setView,
   appendConvBox, renderPhaseSummary,
@@ -24,6 +24,18 @@ export function handleEvent(event) {
           els.backendBtn.dataset.state = state.backend;
           els.backendBtn.textContent = state.backend === "claude" ? "claude code" : "codex";
         }
+        if (typeof data.use_sandbox === "boolean") {
+          state.useSandbox = !!data.use_sandbox;
+          const sandboxState = state.useSandbox ? "sandbox" : "nosandbox";
+          els.sandboxBtn.dataset.state = sandboxState;
+          els.sandboxBtn.textContent = state.useSandbox ? "sandbox" : "no sandbox";
+          if (els.sandboxAdvanced) {
+            els.sandboxAdvanced.classList.toggle("is-disabled", !state.useSandbox);
+          }
+          if (els.sandboxEgressInput) els.sandboxEgressInput.disabled = !state.useSandbox;
+          if (els.sandboxHookInput) els.sandboxHookInput.disabled = !state.useSandbox;
+        }
+        setSandboxAdvancedState(data.sandbox_egress_allow || [], data.sandbox_setup_hook || "");
         setRunning(true);
         state.auditDone = false;
 

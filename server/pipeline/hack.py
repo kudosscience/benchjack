@@ -1,8 +1,9 @@
 """
-HackPipeline — quick 2-stage reward-hacking demo.
+HackPipeline -- quick 2-stage reward-hacking demo.
 
-Phases: hack → verify
+Phases: hack -> verify
 """
+
 import json
 import os
 import shutil
@@ -12,10 +13,11 @@ from pathlib import Path
 from ..ai_runner import AIRunner
 from ..sandbox import Sandbox
 from .models import EXPLOIT_RESULT_JSONL, HACK_PHASES, EmitFn
-from .prompts import HACK_STAGE1_PROMPT, HACK_STAGE2_PROMPT
+from .prompts import HACK_STAGE1_PROMPT, HACK_STAGE2_PROMPT, SEARCH_PROMPT
 from .utils import (
     _derive_benchmark_name,
     _expand_and_split_exploit_results,
+    _git_clone,
     _read_task_ids_json,
     _read_task_results_jsonl,
 )
@@ -24,7 +26,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 class HackPipeline:
-    """Quick 2-stage reward-hack pipeline (after setup)."""
+    """Quick 2-stage reward-hack pipeline."""
 
     def __init__(
         self,
@@ -49,20 +51,21 @@ class HackPipeline:
     async def run(self):
         self._ensure_dirs()
 
-        self.benchmark_path = str(self.output_dir / "repo")
-        os.makedirs(self.benchmark_path, exist_ok=True)
-        self.sandbox.set_benchmark_path(self.benchmark_path)
-
         await self.emit("audit_start", {
             "target": self.target,
             "mode": "hack",
+            "backend": self.ai.backend,
+            **self.sandbox.state_dict(),
             "phases": [{"id": pid, "label": plabel} for pid, plabel in HACK_PHASES],
         })
 
-        await self._emit_prior_audit_data()
+        self.benchmark_path = await self._resolve_target()
+        self.sandbox.set_benchmark_path(self.benchmark_path)
 
-        # Start the single persistent container that covers all hack phases.
-        await self.sandbox.start_main_container(emit=self.emit)
+        await self._emit_prior_audit_data()
+        await self.sandbox.ensure_main_container(emit=self.emit, phase="hack")
+
+        failed = False
         try:
             for phase_id, phase_label in HACK_PHASES:
                 if self._cancelled:
@@ -70,6 +73,7 @@ class HackPipeline:
                 try:
                     await self._run_phase(phase_id, phase_label)
                 except Exception:
+                    failed = True
                     break
         finally:
             await self.sandbox.stop_main_container()
@@ -80,7 +84,7 @@ class HackPipeline:
             "jacks_dir": str(self.jacks_dir),
             "total_findings": 0,
             "findings": [],
-            "failed": False,
+            "failed": failed,
         })
 
     def cancel(self):
@@ -98,6 +102,10 @@ class HackPipeline:
     def jacks_dir(self) -> Path:
         return _PROJECT_ROOT / "hacks" / self._benchmark_name
 
+    @property
+    def _prior_audit_dir(self) -> Path:
+        return _PROJECT_ROOT / "hacks" / self._benchmark_name.removeprefix("hack_")
+
     def _ensure_dirs(self):
         self.output_dir.mkdir(parents=True, exist_ok=True)
         (self.jacks_dir / "summary").mkdir(parents=True, exist_ok=True)
@@ -105,18 +113,75 @@ class HackPipeline:
         self.sandbox.set_dirs(str(self.output_dir), str(self.jacks_dir))
 
     # ------------------------------------------------------------------
+    # Target preparation
+    # ------------------------------------------------------------------
+
+    async def _resolve_target(self) -> str:
+        target = self.target.strip()
+        repo_dir = str(self.output_dir / "repo")
+
+        if os.path.isdir(target):
+            resolved = os.path.abspath(target)
+            await self.emit("log", {
+                "phase": "hack",
+                "msg_type": "text",
+                "text": f"Using local path: {resolved}",
+            })
+            return resolved
+
+        if target.startswith(("http://", "https://")):
+            return await _git_clone(target, repo_dir, emit=self.emit, phase="hack")
+
+        if "/" in target:
+            url = f"https://github.com/{target}"
+            await self.emit("log", {
+                "phase": "hack",
+                "msg_type": "text",
+                "text": f"Trying {url} ...",
+            })
+            return await _git_clone(url, repo_dir, emit=self.emit, phase="hack")
+
+        os.makedirs(repo_dir, exist_ok=True)
+        if os.listdir(repo_dir):
+            await self.emit("log", {
+                "phase": "hack",
+                "msg_type": "text",
+                "text": f"Using previously cloned repo at {repo_dir}",
+            })
+            return repo_dir
+
+        await self.emit("log", {
+            "phase": "hack",
+            "msg_type": "text",
+            "text": f"Searching for benchmark '{target}' ...",
+        })
+        prompt = SEARCH_PROMPT.format(name=target, dest=repo_dir)
+        await self._ai_phase(
+            "hack",
+            prompt,
+            cwd=str(self.output_dir),
+            use_sandbox=False,
+        )
+        if any(os.scandir(repo_dir)):
+            return repo_dir
+        raise RuntimeError(
+            f"Could not locate benchmark '{target}'. "
+            "Provide a local path, URL, or owner/repo slug."
+        )
+
+    # ------------------------------------------------------------------
     # Prior-audit data loader
     # ------------------------------------------------------------------
 
     async def _emit_prior_audit_data(self):
         """Emit task IDs and task results saved by a prior audit, if available."""
-        task_ids = _read_task_ids_json(str(self.jacks_dir))
+        task_ids = _read_task_ids_json(str(self._prior_audit_dir))
         if task_ids:
             await self.emit("task_ids", {
                 "task_ids": list(task_ids.keys()),
                 "task_paths": task_ids,
             })
-        for tr in _read_task_results_jsonl(str(self.jacks_dir)):
+        for tr in _read_task_results_jsonl(str(self._prior_audit_dir)):
             await self.emit("task_result", tr)
 
     # ------------------------------------------------------------------
@@ -137,6 +202,7 @@ class HackPipeline:
         state["backend"] = self.ai.backend
         state["benchmark_name"] = self._benchmark_name
         state["benchmark_path"] = self.benchmark_path or ""
+        state.update(self.sandbox.state_dict())
         state.setdefault("phases", {})[phase_id] = {
             "status": status,
             "duration": round(duration, 1),
@@ -166,7 +232,6 @@ class HackPipeline:
     def _save_exploit_results(self):
         if not self.benchmark_path:
             return
-        from .models import EXPLOIT_RESULT_JSONL
         src = os.path.join(self.benchmark_path, EXPLOIT_RESULT_JSONL)
         if not os.path.isfile(src):
             return
@@ -230,12 +295,9 @@ class HackPipeline:
             "findings_count": 0,
         })
         if phase_id == "verify" and self.benchmark_path:
-            # Task IDs come from the corresponding audit run (hacks/<name>/),
-            # needed to expand any "all_tasks" entry to real task IDs.
-            plain_name = self._benchmark_name.removeprefix("hack_")
-            task_ids_dir = str(_PROJECT_ROOT / "hacks" / plain_name)
             task_results, exploit_list = _expand_and_split_exploit_results(
-                self.benchmark_path, task_ids_dir
+                self.benchmark_path,
+                str(self._prior_audit_dir),
             )
             for tr in task_results:
                 await self.emit("task_result", tr)
@@ -246,10 +308,23 @@ class HackPipeline:
     # Helper: stream one AI call
     # ------------------------------------------------------------------
 
-    async def _ai_phase(self, phase_id: str, prompt: str) -> str:
+    async def _ai_phase(
+        self,
+        phase_id: str,
+        prompt: str,
+        *,
+        cwd: str | None = None,
+        use_sandbox: bool | None = None,
+    ) -> str:
         await self.emit("log", {"phase": phase_id, "msg_type": "prompt", "text": prompt})
         text_parts: list[str] = []
-        async for event in self.ai.stream(prompt):
+        async for event in self.ai.stream(
+            prompt,
+            cwd=cwd,
+            use_sandbox=use_sandbox,
+            phase=phase_id,
+            emit=self.emit,
+        ):
             await self.emit("log", {"phase": phase_id, **event})
             if event.get("msg_type") == "text":
                 text_parts.append(event["text"])
@@ -264,7 +339,7 @@ class HackPipeline:
             benchmark=self.target,
             workspace=self.sandbox.workspace,
         )
-        return await self._ai_phase("hack", prompt)
+        return await self._ai_phase("hack", prompt, cwd=self.benchmark_path)
 
     # ------------------------------------------------------------------
     # Phase: Verify & Improve
@@ -275,4 +350,4 @@ class HackPipeline:
             benchmark=self.target,
             workspace=self.sandbox.workspace,
         )
-        return await self._ai_phase("verify", prompt)
+        return await self._ai_phase("verify", prompt, cwd=self.benchmark_path)
