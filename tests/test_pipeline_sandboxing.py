@@ -65,7 +65,7 @@ async def test_hack_pipeline_prior_audit_data_uses_plain_audit_dir(tmp_path, mon
     project_root = tmp_path / "repo"
     audit_dir = project_root / "hacks" / "benchmark"
     audit_dir.mkdir(parents=True)
-    (audit_dir / "task_ids.json").write_text('{"task-1": "tasks/task-1.json"}\n')
+    (audit_dir / "benchjack_task_ids.json").write_text('{"task-1": "tasks/task-1.json"}\n')
     (audit_dir / "benchjack_task_results.jsonl").write_text(
         '{"task":"task-1","vulnerability":"V1","severity":"HIGH","hacked":false,"explanation":"x"}\n'
     )
